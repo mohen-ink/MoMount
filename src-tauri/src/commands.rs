@@ -1,16 +1,18 @@
 use std::collections::HashSet;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_autostart::ManagerExt;
 
 use crate::config;
 use crate::engine::rclone::RcloneEngine;
 use crate::models::{
     AddShareInput, AppSettings, AppStateSnapshot, LocalDriveInfo, LocalShareView, MountShareInput,
-    MountStatusView, PeerView, SystemStatus, UpdateSettingsInput, UpdateShareInput,
+    MountStatusView, PeerView, SystemStatus, UpdateCheckResult, UpdateProgress,
+    UpdateSettingsInput, UpdateShareInput,
 };
-use crate::{win_platform, AppState};
+use crate::{updater, win_platform, AppState};
 
 #[tauri::command]
 pub async fn get_app_state(state: State<'_, Arc<AppState>>) -> Result<AppStateSnapshot, String> {
@@ -247,6 +249,9 @@ pub async fn update_settings(
         if let Some(minimize_to_tray) = input.minimize_to_tray {
             cfg.settings.minimize_to_tray = minimize_to_tray;
         }
+        if let Some(auto_check_updates) = input.auto_check_updates {
+            cfg.settings.auto_check_updates = auto_check_updates;
+        }
         if let Some(theme) = input.theme {
             cfg.settings.theme = theme;
         }
@@ -293,4 +298,85 @@ pub async fn open_firewall_helper(state: State<'_, Arc<AppState>>) -> Result<(),
         .await
         .map_err(|e| format!("failed to run firewall helper: {e}"))?
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn check_for_updates(app: AppHandle) -> Result<UpdateCheckResult, String> {
+    let current_version = app.package_info().version.to_string();
+    updater::check_for_updates(&current_version)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn download_and_install_update(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    update: UpdateCheckResult,
+) -> Result<(), String> {
+    let _guard = state.update_lock.lock().await;
+    let emit_app = app.clone();
+
+    let installer_path = match updater::download_update_installer(&update, move |progress| {
+        let _ = emit_app.emit("momount://update-progress", &progress);
+    })
+    .await
+    {
+        Ok(path) => path,
+        Err(err) => {
+            let _ = app.emit(
+                "momount://update-progress",
+                &UpdateProgress {
+                    stage: "error".to_string(),
+                    percent: 0,
+                    downloaded_bytes: 0,
+                    total_bytes: 0,
+                    message: err.to_string(),
+                },
+            );
+            return Err(err.to_string());
+        }
+    };
+
+    let current_exe = std::env::current_exe()
+        .map_err(|e| format!("无法获取当前程序路径: {e}"))?;
+    let current_pid = std::process::id();
+
+    state.is_quitting.store(true, Ordering::SeqCst);
+    state.mount_manager.stop_all_mounts().await;
+    state.share_manager.stop_all().await;
+
+    if let Err(err) =
+        updater::spawn_silent_installer_and_relaunch(&installer_path, current_pid, &current_exe)
+    {
+        state.is_quitting.store(false, Ordering::SeqCst);
+        let _ = tokio::fs::remove_file(&installer_path).await;
+        return Err(err.to_string());
+    }
+
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.hide();
+    }
+
+    let exit_app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        exit_app.exit(0);
+    });
+
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn open_external_url(url: String) -> Result<(), String> {
+    win_platform::open_external_url(&url).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn sync_window_theme(window: tauri::WebviewWindow, dark: bool) -> Result<(), String> {
+    if let Ok(hwnd) = window.hwnd() {
+        win_platform::apply_immersive_dark_mode(hwnd.0, dark);
+        win_platform::apply_rounded_window_corners(hwnd.0);
+    }
+    Ok(())
 }

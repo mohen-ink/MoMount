@@ -12,15 +12,29 @@ import {
   Download,
   Copy,
   Network,
+  Sparkles,
+  ExternalLink,
+  ArrowDownCircle,
 } from "lucide-react";
 import { useI18n, formatBytes } from "../i18n";
 import { api, extractErrorMessage } from "../services/api";
-import type { AppSettings, SystemStatus, ThemeMode } from "../types/ipc";
+import type {
+  AppSettings,
+  SystemStatus,
+  ThemeMode,
+  UpdateCheckResult,
+} from "../types/ipc";
 import type { ToastType } from "../components/Toast";
+
+const GITHUB_REPO_URL = "https://github.com/mohen-ink/MoMount";
 
 interface SettingsPageProps {
   settings: AppSettings;
   systemStatus: SystemStatus;
+  availableUpdate: UpdateCheckResult | null;
+  checkingUpdate: boolean;
+  onCheckForUpdates: (silent?: boolean) => Promise<void>;
+  onOpenUpdateModal: () => void;
   onOpenWinFspModal: () => void;
   onToast: (type: ToastType, message: string) => void;
   onRefreshState: () => Promise<void>;
@@ -29,6 +43,10 @@ interface SettingsPageProps {
 export function SettingsPage({
   settings,
   systemStatus,
+  availableUpdate,
+  checkingUpdate,
+  onCheckForUpdates,
+  onOpenUpdateModal,
   onOpenWinFspModal,
   onToast,
   onRefreshState,
@@ -63,7 +81,7 @@ export function SettingsPage({
   };
 
   const handleToggle = async (
-    field: "autostart" | "minimizeToTray",
+    field: "autostart" | "minimizeToTray" | "autoCheckUpdates",
     value: boolean
   ) => {
     try {
@@ -523,6 +541,112 @@ export function SettingsPage({
               </div>
             </div>
           )}
+        </div>
+      </section>
+
+      {/* About & GitHub Auto-Update */}
+      <section className="space-y-2.5">
+        <h2 className="text-xs font-semibold tracking-wider text-slate-500 uppercase dark:text-slate-400">
+          {t.settings.updates.title}
+        </h2>
+        <div className="divide-y divide-slate-100 rounded-2xl border border-slate-200/85 bg-white shadow-2xs dark:divide-white/[0.06] dark:border-white/[0.08] dark:bg-[#191C23]">
+          {/* Version & Check for updates */}
+          <div className="flex flex-wrap items-center justify-between gap-3 p-4">
+            <div className="flex items-center gap-3">
+              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-teal-500/10 text-teal-600 dark:bg-teal-400/12 dark:text-teal-400">
+                <Sparkles className="h-4.5 w-4.5" />
+              </div>
+              <div>
+                <div className="flex flex-wrap items-center gap-2 text-[13.5px] font-medium text-slate-900 dark:text-white">
+                  <span>{t.app.name}</span>
+                  <span className="tabular-nums rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-700 dark:bg-white/[0.08] dark:text-slate-200">
+                    v{systemStatus.appVersion}
+                  </span>
+                  {availableUpdate?.hasUpdate && (
+                    <span className="rounded-full bg-teal-500/12 px-2 py-0.5 text-[11px] font-medium text-teal-700 dark:bg-teal-400/15 dark:text-teal-300">
+                      {fmt(t.settings.updates.newVersionFound, {
+                        version: availableUpdate.latestVersion,
+                      })}
+                    </span>
+                  )}
+                </div>
+                <div className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                  {t.settings.updates.repoDesc}
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => api.openExternalUrl(GITHUB_REPO_URL).catch(() => {})}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 dark:border-white/10 dark:bg-white/[0.04] dark:text-slate-200 dark:hover:bg-white/[0.08]"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                {t.settings.updates.openRepo}
+              </button>
+
+              {availableUpdate?.hasUpdate ? (
+                <button
+                  type="button"
+                  onClick={onOpenUpdateModal}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-teal-600 px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-teal-700 dark:bg-teal-500 dark:text-slate-950 dark:hover:bg-teal-400"
+                >
+                  <ArrowDownCircle className="h-3.5 w-3.5" />
+                  {fmt(t.settings.updates.updateAvailableBtn, {
+                    version: availableUpdate.latestVersion,
+                  })}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={checkingUpdate}
+                  onClick={() => onCheckForUpdates(false)}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-50 dark:border-white/10 dark:bg-white/[0.04] dark:text-slate-200 dark:hover:bg-white/[0.08]"
+                >
+                  <RefreshCw
+                    className={`h-3.5 w-3.5 ${checkingUpdate ? "animate-spin" : ""}`}
+                  />
+                  {checkingUpdate
+                    ? t.settings.updates.checking
+                    : t.settings.updates.checkBtn}
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Auto check on startup toggle */}
+          <div className="flex items-center justify-between gap-4 p-4">
+            <div className="min-w-0">
+              <div className="text-[13.5px] font-medium text-slate-900 dark:text-white">
+                {t.settings.updates.autoCheck}
+              </div>
+              <div className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                {t.settings.updates.autoCheckDesc}
+              </div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={settings.autoCheckUpdates}
+              onClick={() =>
+                handleToggle("autoCheckUpdates", !settings.autoCheckUpdates)
+              }
+              className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full transition-colors ${
+                settings.autoCheckUpdates
+                  ? "bg-teal-600 dark:bg-teal-500"
+                  : "bg-slate-300 dark:bg-white/15"
+              }`}
+            >
+              <span
+                className={`inline-block h-4.5 w-4.5 transform rounded-full bg-white shadow-xs transition-transform ${
+                  settings.autoCheckUpdates
+                    ? "translate-x-[22px]"
+                    : "translate-x-[3px]"
+                }`}
+              />
+            </button>
+          </div>
         </div>
       </section>
     </div>

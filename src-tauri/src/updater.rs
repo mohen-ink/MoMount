@@ -1,0 +1,539 @@
+use std::cmp::Ordering;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::Context;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use tokio::io::AsyncWriteExt;
+use uuid::Uuid;
+use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, DETACHED_PROCESS};
+
+use crate::models::{UpdateCheckResult, UpdateProgress};
+use crate::win_platform;
+
+pub const GITHUB_REPO_OWNER: &str = "mohen-ink";
+pub const GITHUB_REPO_NAME: &str = "MoMount";
+pub const GITHUB_REPO_URL: &str = "https://github.com/mohen-ink/MoMount";
+pub const GITHUB_RELEASES_URL: &str = "https://github.com/mohen-ink/MoMount/releases";
+const GITHUB_LATEST_RELEASE_API: &str =
+    "https://api.github.com/repos/mohen-ink/MoMount/releases/latest";
+
+const MIN_INSTALLER_BYTES: u64 = 1_048_576; // 1 MiB sanity threshold
+
+#[derive(Debug, Deserialize)]
+struct GitHubRelease {
+    tag_name: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    published_at: Option<String>,
+    #[serde(default)]
+    html_url: Option<String>,
+    #[serde(default)]
+    assets: Vec<GitHubAsset>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubAsset {
+    name: String,
+    #[serde(default)]
+    size: u64,
+    browser_download_url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedVersion {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    prerelease: Option<String>,
+}
+
+fn parse_version(raw: &str) -> Option<ParsedVersion> {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    let without_build = trimmed.split('+').next().unwrap_or(trimmed);
+    let (core, prerelease) = match without_build.split_once('-') {
+        Some((c, pre)) => (c, Some(pre.to_string()).filter(|s| !s.is_empty())),
+        None => (without_build, None),
+    };
+
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+
+    Some(ParsedVersion {
+        major,
+        minor,
+        patch,
+        prerelease,
+    })
+}
+
+fn compare_prerelease(a: &str, b: &str) -> Ordering {
+    let a_parts: Vec<&str> = a.split('.').collect();
+    let b_parts: Vec<&str> = b.split('.').collect();
+    let max_len = a_parts.len().max(b_parts.len());
+
+    for idx in 0..max_len {
+        match (a_parts.get(idx), b_parts.get(idx)) {
+            (Some(x), Some(y)) => {
+                let ord = match (x.parse::<u64>(), y.parse::<u64>()) {
+                    (Ok(xn), Ok(yn)) => xn.cmp(&yn),
+                    (Ok(_), Err(_)) => Ordering::Less,
+                    (Err(_), Ok(_)) => Ordering::Greater,
+                    (Err(_), Err(_)) => x.cmp(y),
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            (Some(_), None) => return Ordering::Greater,
+            (None, Some(_)) => return Ordering::Less,
+            (None, None) => break,
+        }
+    }
+    Ordering::Equal
+}
+
+/// Returns `true` when `candidate` represents a strictly newer semver than `current`.
+pub fn is_newer_version(current: &str, candidate: &str) -> bool {
+    let (Some(cur), Some(cand)) = (parse_version(current), parse_version(candidate)) else {
+        return false;
+    };
+
+    match (cand.major, cand.minor, cand.patch).cmp(&(cur.major, cur.minor, cur.patch)) {
+        Ordering::Greater => true,
+        Ordering::Less => false,
+        Ordering::Equal => match (&cur.prerelease, &cand.prerelease) {
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => false,
+            (Some(a), Some(b)) => compare_prerelease(b, a) == Ordering::Greater,
+        },
+    }
+}
+
+fn normalize_version_str(raw: &str) -> String {
+    raw.trim().trim_start_matches(['v', 'V']).to_string()
+}
+
+fn select_installer_asset(assets: &[GitHubAsset]) -> Option<&GitHubAsset> {
+    // Prefer NSIS x64 setup exe, then any setup exe, then any non-sig .exe
+    assets
+        .iter()
+        .find(|a| {
+            let lower = a.name.to_ascii_lowercase();
+            lower.ends_with(".exe") && lower.contains("setup") && lower.contains("x64")
+        })
+        .or_else(|| {
+            assets.iter().find(|a| {
+                let lower = a.name.to_ascii_lowercase();
+                lower.ends_with(".exe") && lower.contains("setup")
+            })
+        })
+        .or_else(|| {
+            assets
+                .iter()
+                .find(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
+        })
+}
+
+fn find_sha256_for_asset(checksums_text: &str, asset_name: &str) -> Option<String> {
+    let target_lower = asset_name.to_ascii_lowercase();
+    for line in checksums_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(hash) = parts.next() else {
+            continue;
+        };
+        let Some(file) = parts.next() else {
+            continue;
+        };
+        let clean_file = file.trim_start_matches('*');
+        let file_name = Path::new(clean_file)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(clean_file);
+        if file_name.to_ascii_lowercase() == target_lower
+            && hash.len() == 64
+            && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+fn build_http_client(current_version: &str, timeout_secs: u64) -> anyhow::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .user_agent(format!("MoMount/{current_version} (+{GITHUB_REPO_URL})"))
+        .connect_timeout(Duration::from_secs(12))
+        .timeout(Duration::from_secs(timeout_secs))
+        .build()
+        .context("failed to build HTTP client")
+}
+
+/// Checks GitHub Releases (`mohen-ink/MoMount`) for a newer version.
+pub async fn check_for_updates(current_version: &str) -> anyhow::Result<UpdateCheckResult> {
+    let current_norm = normalize_version_str(current_version);
+    let client = build_http_client(&current_norm, 20)?;
+
+    let resp = client
+        .get(GITHUB_LATEST_RELEASE_API)
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .send()
+        .await
+        .context("无法连接到 GitHub 更新服务器，请检查网络连接")?;
+
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        // Repository exists but has no published release yet.
+        return Ok(UpdateCheckResult {
+            has_update: false,
+            current_version: current_norm.clone(),
+            latest_version: current_norm,
+            release_name: String::new(),
+            release_notes: String::new(),
+            published_at: None,
+            release_url: GITHUB_RELEASES_URL.to_string(),
+            asset_name: None,
+            asset_size: None,
+            download_url: None,
+            sha256: None,
+        });
+    }
+
+    if !resp.status().is_success() {
+        anyhow::bail!("GitHub Releases API 返回异常状态码：HTTP {}", resp.status());
+    }
+
+    let release: GitHubRelease = resp
+        .json()
+        .await
+        .context("解析 GitHub Release 数据失败")?;
+
+    let latest_version = normalize_version_str(&release.tag_name);
+    let has_update = is_newer_version(&current_norm, &latest_version);
+    let release_name = release
+        .name
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("v{latest_version}"));
+    let release_notes = release.body.unwrap_or_default().trim().to_string();
+    let release_url = release
+        .html_url
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| GITHUB_RELEASES_URL.to_string());
+
+    let installer = select_installer_asset(&release.assets);
+    let asset_name = installer.map(|a| a.name.clone());
+    let asset_size = installer.map(|a| a.size).filter(|&sz| sz > 0);
+    let download_url = installer.map(|a| a.browser_download_url.clone());
+
+    let mut sha256 = None;
+    if has_update {
+        if let Some(ref target_name) = asset_name {
+            if let Some(sums_asset) = release.assets.iter().find(|a| {
+                let lower = a.name.to_ascii_lowercase();
+                lower == "sha256sums.txt" || lower == "checksums.txt"
+            }) {
+                if let Ok(sums_resp) = client.get(&sums_asset.browser_download_url).send().await {
+                    if sums_resp.status().is_success() {
+                        if let Ok(text) = sums_resp.text().await {
+                            sha256 = find_sha256_for_asset(&text, target_name);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(UpdateCheckResult {
+        has_update,
+        current_version: current_norm,
+        latest_version,
+        release_name,
+        release_notes,
+        published_at: release.published_at,
+        release_url,
+        asset_name,
+        asset_size,
+        download_url,
+        sha256,
+    })
+}
+
+fn is_allowed_download_url(url: &str) -> bool {
+    url.starts_with("https://github.com/mohen-ink/MoMount/releases/download/")
+        || url.starts_with("https://objects.githubusercontent.com/")
+        || url.starts_with("https://release-assets.githubusercontent.com/")
+}
+
+/// Downloads the Windows installer for `update`, verifies SHA-256 & PE header, and returns its temp path.
+pub async fn download_update_installer<F>(
+    update: &UpdateCheckResult,
+    on_progress: F,
+) -> anyhow::Result<PathBuf>
+where
+    F: Fn(UpdateProgress) + Send + Sync,
+{
+    let download_url = update
+        .download_url
+        .as_deref()
+        .filter(|u| !u.trim().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("该版本未包含 Windows 安装包，请前往 GitHub Release 页面手动下载"))?;
+
+    if !is_allowed_download_url(download_url) {
+        anyhow::bail!("非预期的更新下载地址：{download_url}");
+    }
+
+    let emit = |stage: &str, percent: u8, downloaded_bytes: u64, total_bytes: u64, message: String| {
+        on_progress(UpdateProgress {
+            stage: stage.to_string(),
+            percent,
+            downloaded_bytes,
+            total_bytes,
+            message,
+        });
+    };
+
+    emit(
+        "downloading",
+        1,
+        0,
+        update.asset_size.unwrap_or(0),
+        format!("正在连接 GitHub 下载 v{}...", update.latest_version),
+    );
+
+    let client = build_http_client(&update.current_version, 600)?;
+    let mut resp = client
+        .get(download_url)
+        .send()
+        .await
+        .context("下载更新包失败，请检查网络连接")?;
+
+    if !resp.status().is_success() {
+        anyhow::bail!("下载更新包返回异常状态码：HTTP {}", resp.status());
+    }
+
+    let total_bytes = resp
+        .content_length()
+        .or(update.asset_size)
+        .unwrap_or(0);
+
+    let safe_ver: String = update
+        .latest_version
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' })
+        .collect();
+    let installer_path = std::env::temp_dir().join(format!(
+        "MoMount-Update-{safe_ver}-{}.exe",
+        Uuid::new_v4().simple()
+    ));
+
+    let download_res: anyhow::Result<String> = async {
+        let mut file = tokio::fs::File::create(&installer_path)
+            .await
+            .with_context(|| format!("无法创建临时更新文件 {}", installer_path.display()))?;
+        let mut hasher = Sha256::new();
+        let mut downloaded: u64 = 0;
+        let mut last_pct: u8 = 1;
+        let mut first_two = [0u8; 2];
+        let mut first_len = 0usize;
+
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .context("下载更新包过程中连接中断")?
+        {
+            if first_len < 2 {
+                let take = (2 - first_len).min(chunk.len());
+                first_two[first_len..first_len + take].copy_from_slice(&chunk[..take]);
+                first_len += take;
+            }
+            hasher.update(&chunk);
+            file.write_all(&chunk)
+                .await
+                .context("写入更新包失败")?;
+            downloaded += chunk.len() as u64;
+
+            let pct = if total_bytes > 0 {
+                ((downloaded.saturating_mul(92)) / total_bytes).clamp(1, 92) as u8
+            } else {
+                last_pct.saturating_add(1).min(88)
+            };
+
+            if pct > last_pct {
+                last_pct = pct;
+                let msg = if total_bytes > 0 {
+                    format!(
+                        "正在下载更新 ({:.1} MB / {:.1} MB)...",
+                        downloaded as f64 / (1024.0 * 1024.0),
+                        total_bytes as f64 / (1024.0 * 1024.0)
+                    )
+                } else {
+                    format!(
+                        "正在下载更新 ({:.1} MB)...",
+                        downloaded as f64 / (1024.0 * 1024.0)
+                    )
+                };
+                emit("downloading", pct, downloaded, total_bytes, msg);
+            }
+        }
+
+        file.flush().await.context("刷新更新包缓冲失败")?;
+
+        if downloaded < MIN_INSTALLER_BYTES || first_len < 2 || &first_two != b"MZ" {
+            anyhow::bail!("下载的文件不是有效的 Windows 安装程序");
+        }
+
+        emit(
+            "verifying",
+            95,
+            downloaded,
+            total_bytes.max(downloaded),
+            "正在校验安装包完整性...".to_string(),
+        );
+
+        let digest = hasher.finalize();
+        let actual_hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        Ok(actual_hex)
+    }
+    .await;
+
+    let actual_hex = match download_res {
+        Ok(hex) => hex,
+        Err(err) => {
+            let _ = tokio::fs::remove_file(&installer_path).await;
+            return Err(err);
+        }
+    };
+
+    if let Some(ref expected) = update.sha256 {
+        if actual_hex != expected.to_ascii_lowercase() {
+            let _ = tokio::fs::remove_file(&installer_path).await;
+            anyhow::bail!("安装包 SHA-256 校验不匹配，已取消安装以保障安全");
+        }
+    }
+
+    emit(
+        "installing",
+        98,
+        total_bytes,
+        total_bytes,
+        "校验通过，正在准备静默安装并重启 MoMount...".to_string(),
+    );
+
+    Ok(installer_path)
+}
+
+/// Spawns a detached helper script that waits for the current MoMount process to exit,
+/// runs the NSIS installer silently (`/S`), relaunches the updated application, and deletes the temp file.
+pub fn spawn_silent_installer_and_relaunch(
+    installer_path: &Path,
+    current_pid: u32,
+    relaunch_exe: &Path,
+) -> anyhow::Result<()> {
+    let installer_escaped = installer_path.to_string_lossy().replace('\'', "''");
+    let exe_escaped = relaunch_exe.to_string_lossy().replace('\'', "''");
+
+    let ps_script = format!(
+        "$ErrorActionPreference = 'SilentlyContinue'; \
+         $pidToWait = {current_pid}; \
+         for ($i = 0; $i -lt 60; $i++) {{ \
+           if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) {{ break }} \
+           Start-Sleep -Milliseconds 250 \
+         }}; \
+         $installer = '{installer_escaped}'; \
+         $exe = '{exe_escaped}'; \
+         $fallbackExe = Join-Path $env:LOCALAPPDATA 'MoMount\\MoMount.exe'; \
+         $proc = Start-Process -FilePath $installer -ArgumentList '/S' -Wait -PassThru; \
+         if ($null -eq $proc -or $proc.ExitCode -ne 0) {{ \
+           Start-Process -FilePath $installer -Wait; \
+         }}; \
+         Start-Sleep -Milliseconds 600; \
+         if (Test-Path -LiteralPath $exe) {{ \
+           Start-Process -FilePath $exe; \
+         }} elseif (Test-Path -LiteralPath $fallbackExe) {{ \
+           Start-Process -FilePath $fallbackExe; \
+         }}; \
+         Remove-Item -LiteralPath $installer -Force -ErrorAction SilentlyContinue"
+    );
+
+    let encoded = win_platform::encode_ps_utf16le(&ps_script);
+
+    std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-EncodedCommand",
+            &encoded,
+        ])
+        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+        .spawn()
+        .context("无法启动更新安装程序")?;
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn semver_comparison_handles_v_prefix_and_prereleases() {
+        assert!(is_newer_version("0.1.0", "0.1.1"));
+        assert!(is_newer_version("0.1.0", "v0.2.0"));
+        assert!(is_newer_version("v0.1.0", "1.0.0"));
+        assert!(is_newer_version("0.2.0-beta.1", "0.2.0"));
+        assert!(is_newer_version("0.2.0-beta.1", "0.2.0-beta.2"));
+        assert!(is_newer_version("0.2.0-alpha.9", "0.2.0-beta.1"));
+
+        assert!(!is_newer_version("0.1.0", "0.1.0"));
+        assert!(!is_newer_version("0.2.0", "v0.1.9"));
+        assert!(!is_newer_version("0.2.0", "0.2.0-rc.1"));
+        assert!(!is_newer_version("invalid", "0.2.0"));
+    }
+
+    #[test]
+    fn checksum_parser_matches_exact_asset_name() {
+        let sample = "\
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  MoMount_0.2.0_x64-setup.exe
+0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef *other.zip
+";
+        assert_eq!(
+            find_sha256_for_asset(sample, "MoMount_0.2.0_x64-setup.exe"),
+            Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_string())
+        );
+        assert_eq!(find_sha256_for_asset(sample, "missing.exe"), None);
+    }
+
+    #[test]
+    fn select_installer_asset_prefers_x64_setup_exe() {
+        let assets = vec![
+            GitHubAsset {
+                name: "SHA256SUMS.txt".to_string(),
+                size: 128,
+                browser_download_url: "https://example.com/sums".to_string(),
+            },
+            GitHubAsset {
+                name: "MoMount_0.2.0_x64-setup.exe".to_string(),
+                size: 45_000_000,
+                browser_download_url: "https://example.com/setup.exe".to_string(),
+            },
+        ];
+        let picked = select_installer_asset(&assets).expect("should find exe");
+        assert_eq!(picked.name, "MoMount_0.2.0_x64-setup.exe");
+    }
+}

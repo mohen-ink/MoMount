@@ -12,6 +12,8 @@ import type {
   MountStatusView,
   PeerView,
   SystemStatus,
+  UpdateCheckResult,
+  UpdateProgress,
   UpdateSettingsInput,
   UpdateShareInput,
   WinFspInstallProgress,
@@ -77,6 +79,7 @@ export function localizeBackendError(err: unknown, locale: string): string {
 // ============================================================================
 const mockListeners = new Set<(snapshot: AppStateSnapshot) => void>();
 const mockWinFspListeners = new Set<(p: WinFspInstallProgress) => void>();
+const mockUpdateListeners = new Set<(p: UpdateProgress) => void>();
 
 let mockState: AppStateSnapshot = {
   settings: {
@@ -85,10 +88,12 @@ let mockState: AppStateSnapshot = {
     controlPort: 45821,
     autostart: true,
     minimizeToTray: true,
+    autoCheckUpdates: true,
     theme: "system",
     language: "zh-CN",
   },
   systemStatus: {
+    appVersion: "0.1.0",
     winfspInstalled: true,
     winfspVersion: "2.0.23075",
     rcloneAvailable: true,
@@ -504,6 +509,9 @@ export const api = {
       ...(input.minimizeToTray !== undefined
         ? { minimizeToTray: input.minimizeToTray }
         : {}),
+      ...(input.autoCheckUpdates !== undefined
+        ? { autoCheckUpdates: input.autoCheckUpdates }
+        : {}),
       ...(input.theme !== undefined ? { theme: input.theme } : {}),
       ...(input.language !== undefined ? { language: input.language } : {}),
     };
@@ -524,6 +532,84 @@ export const api = {
   async openFirewallHelper(): Promise<void> {
     if (isTauriRuntime()) {
       return invoke<void>("open_firewall_helper");
+    }
+  },
+
+  async checkForUpdates(): Promise<UpdateCheckResult> {
+    if (isTauriRuntime()) {
+      return invoke<UpdateCheckResult>("check_for_updates");
+    }
+    await sleep(400);
+    return {
+      hasUpdate: false,
+      currentVersion: mockState.systemStatus.appVersion,
+      latestVersion: mockState.systemStatus.appVersion,
+      releaseName: `v${mockState.systemStatus.appVersion}`,
+      releaseNotes: "",
+      publishedAt: null,
+      releaseUrl: "https://github.com/mohen-ink/MoMount/releases",
+      assetName: null,
+      assetSize: null,
+      downloadUrl: null,
+      sha256: null,
+    };
+  },
+
+  async downloadAndInstallUpdate(update: UpdateCheckResult): Promise<void> {
+    if (isTauriRuntime()) {
+      return invoke<void>("download_and_install_update", { update });
+    }
+    const emit = (p: UpdateProgress) =>
+      mockUpdateListeners.forEach((cb) => cb(p));
+    emit({
+      stage: "downloading",
+      percent: 35,
+      downloadedBytes: 15_000_000,
+      totalBytes: 42_000_000,
+      message: "Downloading update...",
+    });
+    await sleep(500);
+    emit({
+      stage: "verifying",
+      percent: 95,
+      downloadedBytes: 42_000_000,
+      totalBytes: 42_000_000,
+      message: "Verifying checksum...",
+    });
+    await sleep(400);
+    emit({
+      stage: "installing",
+      percent: 100,
+      downloadedBytes: 42_000_000,
+      totalBytes: 42_000_000,
+      message: "Installing update...",
+    });
+  },
+
+  async onUpdateProgress(
+    handler: (progress: UpdateProgress) => void
+  ): Promise<UnlistenFn> {
+    if (isTauriRuntime()) {
+      return listen<UpdateProgress>("momount://update-progress", (event) => {
+        handler(event.payload);
+      });
+    }
+    mockUpdateListeners.add(handler);
+    return () => {
+      mockUpdateListeners.delete(handler);
+    };
+  },
+
+  async openExternalUrl(url: string): Promise<void> {
+    if (isTauriRuntime()) {
+      return invoke<void>("open_external_url", { url });
+    }
+    window.open(url, "_blank", "noopener,noreferrer");
+  },
+
+  async syncWindowTheme(dark: boolean): Promise<void> {
+    if (isTauriRuntime()) {
+      await invoke<void>("sync_window_theme", { dark }).catch(() => {});
     }
   },
 

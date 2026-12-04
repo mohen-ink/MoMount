@@ -54,6 +54,7 @@ pub fn default_config() -> PersistedConfig {
             control_port: DEFAULT_CONTROL_PORT,
             autostart: false,
             minimize_to_tray: true,
+            auto_check_updates: true,
             theme: ThemeMode::System,
             language: "zh-CN".to_string(),
         },

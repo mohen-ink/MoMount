@@ -11,7 +11,11 @@ use get_if_addrs::{get_if_addrs, IfAddr};
 use serde_json::Value;
 use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
-use windows_sys::Win32::Foundation::{CloseHandle, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HANDLE};
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HANDLE, HWND};
+use windows_sys::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_ROUND,
+};
 use windows_sys::Win32::Storage::FileSystem::{
     GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
 };
@@ -27,6 +31,8 @@ use windows_sys::Win32::System::Registry::{
 use windows_sys::Win32::System::Threading::{
     OpenProcess, CREATE_NO_WINDOW, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
 };
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
+use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 use crate::models::{LocalDriveInfo, WinFspInstallProgress};
 
@@ -407,7 +413,7 @@ async fn resolve_winfsp_msi_url(client: &reqwest::Client) -> String {
     WINFSP_FALLBACK_MSI_URL.to_string()
 }
 
-fn encode_ps_utf16le(script: &str) -> String {
+pub(crate) fn encode_ps_utf16le(script: &str) -> String {
     let utf16_bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
     STANDARD.encode(utf16_bytes)
 }
@@ -839,6 +845,69 @@ pub fn add_firewall_rules(rclone_path: &Path) -> anyhow::Result<()> {
         );
     }
 
+    Ok(())
+}
+
+/// Applies native Windows 11 DWM rounded corners (`DWMWCP_ROUND`) to a borderless window.
+/// Safely ignored on older Windows 10 builds where the attribute is unsupported.
+pub fn apply_rounded_window_corners(hwnd: *mut core::ffi::c_void) {
+    if hwnd.is_null() {
+        return;
+    }
+    let preference: u32 = DWMWCP_ROUND as u32;
+    // SAFETY: `hwnd` is a valid Win32 window handle and `preference` is a 4-byte `DWM_WINDOW_CORNER_PREFERENCE`.
+    let hr = unsafe {
+        DwmSetWindowAttribute(
+            hwnd as HWND,
+            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+            (&raw const preference).cast(),
+            std::mem::size_of::<u32>() as u32,
+        )
+    };
+    if hr != 0 {
+        tracing::debug!("DwmSetWindowAttribute(DWMWCP_ROUND) returned HRESULT 0x{hr:08x}");
+    }
+}
+
+/// Syncs DWM immersive dark mode border tinting for the native window frame.
+pub fn apply_immersive_dark_mode(hwnd: *mut core::ffi::c_void, dark: bool) {
+    if hwnd.is_null() {
+        return;
+    }
+    let enabled: i32 = if dark { 1 } else { 0 };
+    // SAFETY: `hwnd` is a valid Win32 window handle and `enabled` is a 4-byte `BOOL`.
+    let _ = unsafe {
+        DwmSetWindowAttribute(
+            hwnd as HWND,
+            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+            (&raw const enabled).cast(),
+            std::mem::size_of::<i32>() as u32,
+        )
+    };
+}
+
+/// Opens an approved GitHub URL in the user's default Windows browser.
+pub fn open_external_url(url: &str) -> anyhow::Result<()> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://github.com/mohen-ink/MoMount") {
+        anyhow::bail!("unsupported external URL: {trimmed}");
+    }
+    let verb_w = to_wide_null("open");
+    let url_w = to_wide_null(trimmed);
+    // SAFETY: `ShellExecuteW` receives valid NUL-terminated UTF-16 strings.
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb_w.as_ptr(),
+            url_w.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (result as isize) <= 32 {
+        anyhow::bail!("ShellExecuteW failed with code {}", result as isize);
+    }
     Ok(())
 }
 

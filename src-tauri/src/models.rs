@@ -21,6 +21,10 @@ pub enum MountState {
     AuthFailed,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -29,6 +33,8 @@ pub struct AppSettings {
     pub control_port: u16,
     pub autostart: bool,
     pub minimize_to_tray: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
     pub theme: ThemeMode,
     pub language: String,
 }
@@ -41,6 +47,7 @@ impl Default for AppSettings {
             control_port: 45821,
             autostart: false,
             minimize_to_tray: true,
+            auto_check_updates: true,
             theme: ThemeMode::System,
             language: "zh-CN".to_string(),
         }
@@ -166,6 +173,7 @@ pub struct LocalDriveInfo {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SystemStatus {
+    pub app_version: String,
     pub winfsp_installed: bool,
     pub winfsp_version: Option<String>,
     pub rclone_available: bool,
@@ -236,8 +244,35 @@ pub struct UpdateSettingsInput {
     pub device_name: Option<String>,
     pub autostart: Option<bool>,
     pub minimize_to_tray: Option<bool>,
+    pub auto_check_updates: Option<bool>,
     pub theme: Option<ThemeMode>,
     pub language: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateCheckResult {
+    pub has_update: bool,
+    pub current_version: String,
+    pub latest_version: String,
+    pub release_name: String,
+    pub release_notes: String,
+    pub published_at: Option<String>,
+    pub release_url: String,
+    pub asset_name: Option<String>,
+    pub asset_size: Option<u64>,
+    pub download_url: Option<String>,
+    pub sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateProgress {
+    pub stage: String,
+    pub percent: u8,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

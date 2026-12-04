@@ -14,6 +14,7 @@ export interface AppSettings {
   controlPort: number;
   autostart: boolean;
   minimizeToTray: boolean;
+  autoCheckUpdates: boolean;
   theme: ThemeMode;
   language: string;
 }
@@ -76,6 +77,7 @@ export interface LocalDriveInfo {
 }
 
 export interface SystemStatus {
+  appVersion: string;
   winfspInstalled: boolean;
   winfspVersion: string | null;
   rcloneAvailable: boolean;
@@ -134,6 +136,29 @@ export interface UpdateSettingsInput {
   deviceName?: string;
   autostart?: boolean;
   minimizeToTray?: boolean;
+  autoCheckUpdates?: boolean;
   theme?: ThemeMode;
   language?: string;
+}
+
+export interface UpdateCheckResult {
+  hasUpdate: boolean;
+  currentVersion: string;
+  latestVersion: string;
+  releaseName: string;
+  releaseNotes: string;
+  publishedAt: string | null;
+  releaseUrl: string;
+  assetName: string | null;
+  assetSize: number | null;
+  downloadUrl: string | null;
+  sha256: string | null;
+}
+
+export interface UpdateProgress {
+  stage: "downloading" | "verifying" | "installing" | "error" | string;
+  percent: number;
+  downloadedBytes: number;
+  totalBytes: number;
+  message: string;
 }

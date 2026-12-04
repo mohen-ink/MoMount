@@ -6,6 +6,7 @@ pub mod manager;
 pub mod models;
 pub mod network;
 pub mod tray;
+pub mod updater;
 pub mod win_platform;
 
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
@@ -34,6 +35,7 @@ pub struct AppState {
     pub mount_manager: Arc<MountManager>,
     pub rclone_version: RwLock<Option<String>>,
     pub winfsp_install_lock: AsyncMutex<()>,
+    pub update_lock: AsyncMutex<()>,
     pub is_quitting: AtomicBool,
     state_notify_tx: mpsc::Sender<()>,
 }
@@ -84,6 +86,7 @@ impl AppState {
             .control_port;
 
         SystemStatus {
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
             winfsp_installed,
             winfsp_version,
             rclone_available,
@@ -175,8 +178,11 @@ pub fn run() {
         .setup(move |app| {
             let app_handle = app.handle().clone();
 
-            if start_minimized {
-                if let Some(win) = app.get_webview_window("main") {
+            if let Some(win) = app.get_webview_window("main") {
+                if let Ok(hwnd) = win.hwnd() {
+                    win_platform::apply_rounded_window_corners(hwnd.0);
+                }
+                if start_minimized {
                     let _ = win.hide();
                 }
             }
@@ -265,6 +271,7 @@ pub fn run() {
                     mount_manager,
                     rclone_version: RwLock::new(None),
                     winfsp_install_lock: AsyncMutex::new(()),
+                    update_lock: AsyncMutex::new(()),
                     is_quitting: AtomicBool::new(false),
                     state_notify_tx,
                 })
@@ -350,6 +357,10 @@ pub fn run() {
             commands::update_settings,
             commands::clear_vfs_cache,
             commands::open_firewall_helper,
+            commands::check_for_updates,
+            commands::download_and_install_update,
+            commands::open_external_url,
+            commands::sync_window_theme,
         ])
         .run(tauri::generate_context!())
         .expect("error while running MoMount application");

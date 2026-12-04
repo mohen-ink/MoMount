@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, Download, X, Loader2 } from "lucide-react";
 import { I18nProvider, useI18n } from "./i18n";
 import { api, extractErrorMessage } from "./services/api";
@@ -9,10 +9,13 @@ import type {
   PeerView,
   RemoteShareView,
   ThemeMode,
+  UpdateCheckResult,
 } from "./types/ipc";
 import { Sidebar, type NavTab } from "./components/Sidebar";
+import { TitleBar } from "./components/TitleBar";
 import { ToastContainer, type ToastItem, type ToastType } from "./components/Toast";
 import { WinFspModal } from "./components/WinFspModal";
+import { UpdateModal } from "./components/UpdateModal";
 import { MountModal, type MountModalTarget } from "./components/MountModal";
 import { ShareModal, type ShareModalInitial } from "./components/ShareModal";
 import { ManualPeerModal } from "./components/ManualPeerModal";
@@ -27,10 +30,12 @@ const INITIAL_FALLBACK_STATE: AppStateSnapshot = {
     controlPort: 45821,
     autostart: false,
     minimizeToTray: true,
+    autoCheckUpdates: true,
     theme: "system",
     language: "zh-CN",
   },
   systemStatus: {
+    appVersion: "0.1.0",
     winfspInstalled: true,
     winfspVersion: null,
     rcloneAvailable: true,
@@ -54,6 +59,7 @@ function useThemeSync(theme: ThemeMode) {
       const isDark =
         theme === "dark" || (theme === "system" && media.matches);
       root.classList.toggle("dark", isDark);
+      api.syncWindowTheme(isDark).catch(() => {});
     };
 
     apply();
@@ -81,6 +87,13 @@ function AppShell({
   const [mountTarget, setMountTarget] = useState<MountModalTarget | null>(null);
   const [shareModal, setShareModal] = useState<ShareModalInitial | null>(null);
 
+  // Auto-update state
+  const [availableUpdate, setAvailableUpdate] =
+    useState<UpdateCheckResult | null>(null);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const autoCheckTriggeredRef = useRef(false);
+
   // Toasts
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
@@ -95,6 +108,50 @@ function AppShell({
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((item) => item.id !== id));
   }, []);
+
+  const handleCheckForUpdates = useCallback(
+    async (silent = false) => {
+      setCheckingUpdate(true);
+      try {
+        const res = await api.checkForUpdates();
+        if (res.hasUpdate) {
+          setAvailableUpdate(res);
+          setUpdateModalOpen(true);
+        } else {
+          setAvailableUpdate(null);
+          if (!silent) {
+            pushToast(
+              "info",
+              fmt(t.settings.updates.upToDate, { version: res.currentVersion })
+            );
+          }
+        }
+      } catch (err) {
+        if (!silent) {
+          pushToast("error", extractErrorMessage(err));
+        }
+      } finally {
+        setCheckingUpdate(false);
+      }
+    },
+    [fmt, pushToast, t.settings.updates.upToDate]
+  );
+
+  // Silent background check shortly after startup when enabled
+  useEffect(() => {
+    if (
+      loading ||
+      !state.settings.autoCheckUpdates ||
+      autoCheckTriggeredRef.current
+    ) {
+      return;
+    }
+    autoCheckTriggeredRef.current = true;
+    const timer = window.setTimeout(() => {
+      handleCheckForUpdates(true).catch(() => {});
+    }, 2500);
+    return () => window.clearTimeout(timer);
+  }, [loading, state.settings.autoCheckUpdates, handleCheckForUpdates]);
 
   const mountedCount = useMemo(
     () => state.mounts.filter((m) => m.state === "mounted").length,
@@ -148,6 +205,8 @@ function AppShell({
   const handleCloseManualPeerModal = useCallback(() => setManualPeerOpen(false), []);
   const handleCloseWinFspModal = useCallback(() => setWinfspOpen(false), []);
   const handleOpenWinFspModal = useCallback(() => setWinfspOpen(true), []);
+  const handleCloseUpdateModal = useCallback(() => setUpdateModalOpen(false), []);
+  const handleOpenUpdateModal = useCallback(() => setUpdateModalOpen(true), []);
 
   const showWinFspBanner =
     !loading && !state.systemStatus.winfspInstalled && !bannerDismissed;
@@ -161,10 +220,14 @@ function AppShell({
         activeSharesCount={activeSharesCount}
         settings={state.settings}
         systemStatus={state.systemStatus}
-        onOpenWinFspModal={() => setWinfspOpen(true)}
+        availableUpdate={availableUpdate}
+        onOpenWinFspModal={handleOpenWinFspModal}
+        onOpenUpdateModal={handleOpenUpdateModal}
       />
 
       <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
+        <TitleBar />
+
         {/* Optional dismissible WinFsp missing banner */}
         {showWinFspBanner && (
           <div className="shrink-0 border-b border-amber-500/20 bg-amber-500/[0.09] px-6 py-2.5 dark:bg-amber-400/[0.08]">
@@ -203,7 +266,7 @@ function AppShell({
         )}
 
         {/* Main scrollable viewport */}
-        <div className="flex-1 overflow-y-auto px-6 py-6 sm:px-8">
+        <div className="flex-1 overflow-y-auto px-6 pt-2 pb-6 sm:px-8">
           <div className="mx-auto max-w-4xl">
             {loading ? (
               <div className="flex h-64 items-center justify-center gap-2.5 text-sm text-slate-400">
@@ -236,7 +299,11 @@ function AppShell({
               <SettingsPage
                 settings={state.settings}
                 systemStatus={state.systemStatus}
-                onOpenWinFspModal={() => setWinfspOpen(true)}
+                availableUpdate={availableUpdate}
+                checkingUpdate={checkingUpdate}
+                onCheckForUpdates={handleCheckForUpdates}
+                onOpenUpdateModal={handleOpenUpdateModal}
+                onOpenWinFspModal={handleOpenWinFspModal}
                 onToast={pushToast}
                 onRefreshState={onRefreshState}
               />
@@ -299,6 +366,12 @@ function AppShell({
         systemStatus={state.systemStatus}
         onClose={handleCloseWinFspModal}
         onInstalled={onRefreshState}
+      />
+
+      <UpdateModal
+        open={updateModalOpen}
+        update={availableUpdate}
+        onClose={handleCloseUpdateModal}
       />
 
       <ToastContainer toasts={toasts} onDismiss={dismissToast} />

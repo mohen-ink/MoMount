@@ -1,0 +1,172 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0). Leave empty when running on a tag ref."
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    name: Build & Publish Windows Release
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve release tag and sync version
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = "${{ inputs.tag }}".Trim()
+          if ([string]::IsNullOrWhiteSpace($tag)) {
+            $tag = "${{ github.ref_name }}".Trim()
+          }
+          if (-not ($tag -match '^v\d+\.\d+\.\d+')) {
+            throw "Release tag must follow semver format vX.Y.Z (got: '$tag')."
+          }
+
+          $version = $tag -replace '^[vV]', ''
+          $isPrerelease = if ($version -match '-') { "true" } else { "false" }
+
+          Write-Host "Tag: $tag | Version: $version | Prerelease: $isPrerelease"
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "prerelease=$isPrerelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Extract release notes from CHANGELOG.md
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/extract-changelog.ps1 `
+            -Tag "${{ steps.meta.outputs.tag }}" `
+            -ChangelogPath "CHANGELOG.md" `
+            -OutFile "release-notes.md"
+
+          Write-Host "----- Extracted Release Notes -----"
+          Get-Content -LiteralPath "release-notes.md" -Encoding UTF8
+          Write-Host "-----------------------------------"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> target"
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Sync version from tag into project manifests
+        shell: pwsh
+        run: |
+          $version = "${{ steps.meta.outputs.version }}"
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+
+          $pkgJson = Get-Content -LiteralPath "package.json" -Raw -Encoding UTF8
+          $pkgJson = [regex]::Replace($pkgJson, '("version"\s*:\s*")[^"]+(")', "`${1}$version`${2}", 1)
+          [System.IO.File]::WriteAllText((Resolve-Path "package.json"), $pkgJson, $utf8NoBom)
+
+          $tauriJson = Get-Content -LiteralPath "src-tauri/tauri.conf.json" -Raw -Encoding UTF8
+          $tauriJson = [regex]::Replace($tauriJson, '("version"\s*:\s*")[^"]+(")', "`${1}$version`${2}", 1)
+          [System.IO.File]::WriteAllText((Resolve-Path "src-tauri/tauri.conf.json"), $tauriJson, $utf8NoBom)
+
+          $cargoToml = Get-Content -LiteralPath "src-tauri/Cargo.toml" -Raw -Encoding UTF8
+          $cargoToml = [regex]::Replace($cargoToml, '(?m)^(version\s*=\s*")[^"]+(")', "`${1}$version`${2}", 1)
+          [System.IO.File]::WriteAllText((Resolve-Path "src-tauri/Cargo.toml"), $cargoToml, $utf8NoBom)
+
+      - name: Fetch bundled rclone and WinFsp offline installer
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/fetch-rclone.ps1
+          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/fetch-winfsp.ps1
+
+      - name: Build frontend
+        run: npm run build
+
+      - name: Run Rust unit tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Build Tauri NSIS installer
+        run: npx tauri build --bundles nsis
+
+      - name: Collect release artifacts and generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $outDir = "release-assets"
+          New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+
+          $nsisFiles = Get-ChildItem -Path "src-tauri/target/release/bundle/nsis" -Filter "*.exe" -File
+          if ($nsisFiles.Count -eq 0) {
+            throw "No NSIS .exe installer was produced."
+          }
+
+          $checksumLines = New-Object System.Collections.Generic.List[string]
+          foreach ($file in $nsisFiles) {
+            $dest = Join-Path $outDir $file.Name
+            Copy-Item -LiteralPath $file.FullName -Destination $dest -Force
+            $hash = (Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash.ToLowerInvariant()
+            $checksumLines.Add("$hash  $($file.Name)")
+            Write-Host "Artifact: $($file.Name) ($($file.Length) bytes) | SHA256: $hash"
+          }
+
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          $sumsPath = Join-Path (Resolve-Path $outDir) "SHA256SUMS.txt"
+          [System.IO.File]::WriteAllText($sumsPath, (($checksumLines -join "`n") + "`n"), $utf8NoBom)
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $isPrerelease = "${{ steps.meta.outputs.prerelease }}" -eq "true"
+          $assets = Get-ChildItem -Path "release-assets" -File | ForEach-Object { $_.FullName }
+
+          $prevPref = $ErrorActionPreference
+          $ErrorActionPreference = "Continue"
+          gh release view $tag 2>&1 | Out-Null
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prevPref
+
+          if ($exists) {
+            Write-Host "Release $tag already exists; updating notes and assets..."
+            gh release edit $tag --title "MoMount $tag" --notes-file "release-notes.md"
+            if ($LASTEXITCODE -ne 0) { throw "gh release edit failed with exit code $LASTEXITCODE" }
+            gh release upload $tag @assets --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload failed with exit code $LASTEXITCODE" }
+          }
+          else {
+            $argsList = @(
+              "release", "create", $tag,
+              "--title", "MoMount $tag",
+              "--notes-file", "release-notes.md"
+            )
+            if ($isPrerelease) {
+              $argsList += "--prerelease"
+            }
+            $argsList += $assets
+            & gh @argsList
+            if ($LASTEXITCODE -ne 0) { throw "gh release create failed with exit code $LASTEXITCODE" }
+          }
