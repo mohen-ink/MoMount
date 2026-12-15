@@ -40,12 +40,7 @@ pub fn config_file_path() -> PathBuf {
 
 /// Builds a fresh default configuration for first-run initialization.
 pub fn default_config() -> PersistedConfig {
-    let device_name = std::env::var("COMPUTERNAME")
-        .or_else(|_| std::env::var("HOSTNAME"))
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "MoMount-PC".to_string());
+    let device_name = crate::platform::default_device_name();
 
     PersistedConfig {
         settings: AppSettings {
@@ -205,6 +200,7 @@ mod tests {
             last_ip: "192.168.1.50".to_string(),
             control_port: 45821,
             drive_letter: "Z".to_string(),
+            mount_path: None,
             password_dpapi: Some("dpapi-val".to_string()),
             auto_mount: true,
             is_manual: false,

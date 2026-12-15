@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -7,17 +7,19 @@ use std::time::Duration;
 use anyhow::Context;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
-use get_if_addrs::{get_if_addrs, IfAddr};
 use serde_json::Value;
 use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
-use windows_sys::Win32::Foundation::{CloseHandle, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HANDLE, HWND};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HANDLE, HWND, NO_ERROR,
+};
 use windows_sys::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
     DWMWCP_ROUND,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
+    GetCompressedFileSizeW, GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives,
+    GetVolumeInformationW, INVALID_FILE_SIZE,
 };
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
@@ -34,6 +36,7 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
+use super::parse_drive_letter;
 use crate::models::{LocalDriveInfo, WinFspInstallProgress};
 
 const DRIVE_REMOVABLE: u32 = 2;
@@ -42,6 +45,15 @@ const DRIVE_FIXED: u32 = 3;
 const WINFSP_LATEST_API_URL: &str = "https://api.github.com/repos/winfsp/winfsp/releases/latest";
 const WINFSP_FALLBACK_MSI_URL: &str =
     "https://github.com/winfsp/winfsp/releases/download/v2.0/winfsp-2.0.23075.msi";
+
+pub fn default_device_name() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "MoMount-PC".to_string())
+}
 
 /// RAII wrapper around a Win32 Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
 ///
@@ -146,6 +158,19 @@ impl Drop for RegKeyGuard {
                 RegCloseKey(self.0);
             }
         }
+    }
+}
+
+pub(super) fn allocated_file_bytes(path: &Path, meta: &std::fs::Metadata) -> u64 {
+    let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut high = 0;
+    // SAFETY: The path is NUL-terminated and high is a valid output pointer.
+    unsafe {
+        let low = GetCompressedFileSizeW(path.as_ptr(), &mut high);
+        if low == INVALID_FILE_SIZE && GetLastError() != NO_ERROR {
+            return meta.len();
+        }
+        (u64::from(high) << 32) | u64::from(low)
     }
 }
 
@@ -642,17 +667,6 @@ pub fn list_local_drives() -> Vec<LocalDriveInfo> {
     drives
 }
 
-/// Extracts a normalized single uppercase ASCII drive letter (`A`..=`Z`) from formats like `"Z"`, `"z:"`, or `"Z:\\"`.
-pub fn parse_drive_letter(raw: &str) -> Option<char> {
-    let trimmed = raw.trim().trim_end_matches(['\\', '/']).trim_end_matches(':');
-    let mut chars = trimmed.chars();
-    let ch = chars.next()?;
-    if chars.next().is_some() || !ch.is_ascii_alphabetic() {
-        return None;
-    }
-    Some(ch.to_ascii_uppercase())
-}
-
 /// Checks whether a Windows drive letter is currently occupied or invalid.
 pub fn is_drive_letter_in_use(letter: &str) -> bool {
     let Some(ch) = parse_drive_letter(letter) else {
@@ -718,93 +732,6 @@ pub fn open_in_explorer(drive_letter: &str) -> anyhow::Result<()> {
         .spawn()
         .with_context(|| format!("failed to launch explorer.exe for {target}"))?;
     Ok(())
-}
-
-/// Computes total size in bytes of all regular files under `path` without following symlinks.
-pub fn compute_dir_size(path: &Path) -> u64 {
-    if !path.exists() {
-        return 0;
-    }
-    let mut total = 0u64;
-    let mut stack = vec![path.to_path_buf()];
-
-    while let Some(current) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&current) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
-                continue;
-            };
-            let file_type = meta.file_type();
-            if file_type.is_symlink() {
-                continue;
-            }
-            if file_type.is_file() {
-                total = total.saturating_add(meta.len());
-            } else if file_type.is_dir() {
-                stack.push(entry.path());
-            }
-        }
-    }
-
-    total
-}
-
-/// Removes contents inside `path` (preserving `path` itself), skipping locked entries and returning bytes freed.
-pub fn clear_dir_contents(path: &Path) -> u64 {
-    if !path.is_dir() {
-        return 0;
-    }
-    clear_dir_recursive(path, false)
-}
-
-fn clear_dir_recursive(dir: &Path, remove_self: bool) -> u64 {
-    let mut freed = 0u64;
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return 0;
-    };
-
-    for entry in entries.flatten() {
-        let entry_path = entry.path();
-        let Ok(meta) = std::fs::symlink_metadata(&entry_path) else {
-            continue;
-        };
-        let ft = meta.file_type();
-        if ft.is_symlink() {
-            let _ = std::fs::remove_file(&entry_path).or_else(|_| std::fs::remove_dir(&entry_path));
-        } else if ft.is_dir() {
-            freed = freed.saturating_add(clear_dir_recursive(&entry_path, true));
-        } else if ft.is_file() {
-            let len = meta.len();
-            if std::fs::remove_file(&entry_path).is_ok() {
-                freed = freed.saturating_add(len);
-            }
-        }
-    }
-
-    if remove_self {
-        let _ = std::fs::remove_dir(dir);
-    }
-    freed
-}
-
-/// Returns unique non-loopback, non-link-local local IPv4 addresses.
-pub fn get_local_ipv4s() -> Vec<String> {
-    let Ok(ifaces) = get_if_addrs() else {
-        return Vec::new();
-    };
-
-    let mut ips = BTreeSet::new();
-    for iface in ifaces {
-        if let IfAddr::V4(v4) = iface.addr {
-            let ip = v4.ip;
-            if !ip.is_loopback() && !ip.is_link_local() && !ip.is_unspecified() {
-                ips.insert(ip.to_string());
-            }
-        }
-    }
-    ips.into_iter().collect()
 }
 
 /// Launches an elevated PowerShell process to configure Windows Defender Firewall rules for MoMount and rclone.

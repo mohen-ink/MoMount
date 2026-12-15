@@ -5,7 +5,9 @@ use base64::Engine;
 use hmac::{Hmac, Mac};
 use rand::RngCore;
 use sha2::Sha256;
+#[cfg(target_os = "windows")]
 use windows_sys::Win32::Foundation::LocalFree;
+#[cfg(target_os = "windows")]
 use windows_sys::Win32::Security::Cryptography::{
     CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
 };
@@ -19,6 +21,7 @@ const RCLONE_CRYPT_KEY: [u8; 32] = [
     0xd3, 0x90, 0x19, 0x8e, 0xb8, 0x12, 0x8a, 0xfb, 0xf4, 0xde, 0x16, 0x2b, 0x8b, 0x95, 0xf6, 0x38,
 ];
 
+#[cfg(target_os = "windows")]
 /// Encrypts a UTF-8 string using Windows DPAPI (`CryptProtectData`) and encodes as standard base64.
 pub fn dpapi_encrypt(plain: &str) -> anyhow::Result<String> {
     let bytes = plain.as_bytes();
@@ -65,6 +68,7 @@ pub fn dpapi_encrypt(plain: &str) -> anyhow::Result<String> {
     Ok(encoded)
 }
 
+#[cfg(target_os = "windows")]
 /// Decrypts a base64-encoded Windows DPAPI payload using `CryptUnprotectData`.
 pub fn dpapi_decrypt(cipher_b64: &str) -> anyhow::Result<String> {
     let cipher_bytes = STANDARD
@@ -112,6 +116,165 @@ pub fn dpapi_decrypt(cipher_b64: &str) -> anyhow::Result<String> {
 
     String::from_utf8(plain_bytes).context("DPAPI decrypted bytes are not valid UTF-8")
 }
+
+#[cfg(target_os = "macos")]
+mod local_key {
+    use super::{Engine, STANDARD};
+    use aes_gcm::{aead::Aead, Aes256Gcm, KeyInit, Nonce};
+    use anyhow::Context;
+
+    use std::fs::{self, OpenOptions, Permissions};
+    use std::io::{ErrorKind, Read, Write};
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::path::Path;
+
+    fn read_master_key(path: &Path) -> std::io::Result<[u8; 32]> {
+        let mut file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)?;
+        let meta = file.metadata()?;
+        if meta.permissions().mode() & 0o7777 != 0o600 {
+            file.set_permissions(Permissions::from_mode(0o600))?;
+        }
+        if meta.len() != 32 {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidData,
+                "invalid master key length",
+            ));
+        }
+        let mut key = [0; 32];
+        file.read_exact(&mut key)?;
+        Ok(key)
+    }
+
+    fn load_or_create_master_key(path: &Path) -> anyhow::Result<[u8; 32]> {
+        match read_master_key(path) {
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            result => return Ok(result?),
+        }
+
+        fs::create_dir_all(path.parent().context("missing master key directory")?)?;
+        let temp = path.with_file_name(format!(".master.{}.tmp", uuid::Uuid::new_v4()));
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp)?;
+        let key = rand::random::<[u8; 32]>();
+        // Publish only a complete key, without overwriting a concurrent creator.
+        let result = file
+            .write_all(&key)
+            .and_then(|_| file.sync_all())
+            .and_then(|_| fs::hard_link(&temp, path));
+        fs::remove_file(&temp)?;
+        match result {
+            Ok(()) => Ok(key),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => Ok(read_master_key(path)?),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    #[cfg(not(test))]
+    fn master_key() -> anyhow::Result<&'static [u8; 32]> {
+        use std::sync::{Mutex, OnceLock};
+
+        static KEY: OnceLock<[u8; 32]> = OnceLock::new();
+        static INIT: Mutex<()> = Mutex::new(());
+
+        if let Some(key) = KEY.get() {
+            return Ok(key);
+        }
+        let _guard = INIT.lock().unwrap();
+        if let Some(key) = KEY.get() {
+            return Ok(key);
+        }
+        let key = load_or_create_master_key(&crate::config::app_data_dir().join(".master.key"))?;
+        Ok(KEY.get_or_init(|| key))
+    }
+
+    #[cfg(test)]
+    fn master_key() -> anyhow::Result<&'static [u8; 32]> {
+        Ok(&[42; 32])
+    }
+
+    fn encrypt_with_key(key: &[u8; 32], plain: &str) -> anyhow::Result<String> {
+        let nonce = rand::random::<[u8; 12]>();
+        let cipher = Aes256Gcm::new(key.into())
+            .encrypt(Nonce::from_slice(&nonce), plain.as_bytes())
+            .map_err(|_| anyhow::anyhow!("AES-GCM encryption failed"))?;
+        let mut payload = nonce.to_vec();
+        payload.extend_from_slice(&cipher);
+        Ok(format!("kc1:{}", STANDARD.encode(payload)))
+    }
+
+    fn decrypt_with_key(key: &[u8; 32], cipher: &str) -> anyhow::Result<String> {
+        let encoded = cipher
+            .strip_prefix("kc1:")
+            .context("unknown ciphertext format")?;
+        let payload = STANDARD.decode(encoded)?;
+        anyhow::ensure!(payload.len() >= 12 + 16, "truncated AES-GCM payload");
+        let (nonce, ciphertext) = payload.split_at(12);
+        let plain = Aes256Gcm::new(key.into())
+            .decrypt(Nonce::from_slice(nonce), ciphertext)
+            .map_err(|_| anyhow::anyhow!("AES-GCM authentication failed"))?;
+        Ok(String::from_utf8(plain)?)
+    }
+
+    pub fn dpapi_encrypt(plain: &str) -> anyhow::Result<String> {
+        encrypt_with_key(master_key()?, plain)
+    }
+
+    pub fn dpapi_decrypt(cipher: &str) -> anyhow::Result<String> {
+        decrypt_with_key(master_key()?, cipher)
+    }
+
+    #[test]
+    fn master_key_permissions_reuse_and_invalid_length() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let path = dir.join(".master.key");
+        let key = load_or_create_master_key(&path)?;
+        let meta = fs::metadata(&path)?;
+        assert_eq!(meta.permissions().mode() & 0o7777, 0o600);
+        assert_eq!(meta.len(), 32);
+        fs::set_permissions(&path, Permissions::from_mode(0o644))?;
+        assert_eq!(load_or_create_master_key(&path)?, key);
+        assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o7777, 0o600);
+        for len in [31, 33] {
+            fs::write(&path, vec![0; len])?;
+            assert!(load_or_create_master_key(&path).is_err());
+        }
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn aes_gcm_roundtrip_and_tamper_detection() {
+        let key = [7; 32];
+        for plain in ["", "password", "密码🔐"] {
+            let cipher = encrypt_with_key(&key, plain).unwrap();
+            assert_ne!(cipher, encrypt_with_key(&key, plain).unwrap());
+            assert_eq!(decrypt_with_key(&key, &cipher).unwrap(), plain);
+            assert!(decrypt_with_key(&[8; 32], &cipher).is_err());
+            let payload = STANDARD
+                .decode(cipher.strip_prefix("kc1:").unwrap())
+                .unwrap();
+            assert_eq!(payload.len(), 12 + plain.len() + 16);
+            for i in [0, 12, payload.len() - 1] {
+                let mut changed = payload.clone();
+                changed[i] ^= 1;
+                let altered = format!("kc1:{}", STANDARD.encode(changed));
+                assert!(decrypt_with_key(&key, &altered).is_err());
+            }
+        }
+        for invalid in ["kc2:AAAA", "kc1:!", "kc1:AAAA"] {
+            assert!(decrypt_with_key(&key, invalid).is_err());
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub use local_key::{dpapi_decrypt, dpapi_encrypt};
 
 /// Obscures a password using Rclone's standard AES-256-CTR algorithm and URL-safe base64 without padding.
 pub fn rclone_obscure(plain: &str) -> anyhow::Result<String> {
