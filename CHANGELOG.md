@@ -2,9 +2,23 @@
 
 本项目的所有重要变更都将记录在此文件中。
 
-发布新版本时，请按 `## [x.y.z] - YYYY-MM-DD` 格式在此文件顶部添加对应版本的更新日志，推送 `vX.Y.Z` Tag 后，GitHub Actions 会自动构建 Windows 安装包并读取对应版本的日志发布 Release。
+发布新版本时，请按 `## [x.y.z] - YYYY-MM-DD` 格式在此文件顶部添加对应版本的更新日志，推送 `vX.Y.Z` Tag 后，GitHub Actions 会自动构建 Windows 与 macOS 安装包并读取对应版本的日志发布 Release。
 
 ## [Unreleased]
+
+## [0.1.1] - 2026-12-15
+
+### 新增
+- 正式支持 **macOS（Apple Silicon）**，可与 Windows 局域网双向发现、共享与挂载。
+- macOS 采用内置固定版本 `rclone v1.76.1` + 零驱动 `nfsmount` 挂载至本地目录（默认 `~/MoMount/`），支持安全卸载、启动残留清理与「在 Finder 中打开」。
+- macOS 适配原生标题栏与红黄绿窗口控制、关闭至托盘自动隐藏 Dock 图标、模板菜单栏图标与纯白圆角应用图标。
+- macOS 凭证采用本地 `0600` 随机主密钥 + AES-256-GCM 加密，升级新版本不再反复弹出钥匙串密码框。
+- 支持 macOS 应用内检查更新并下载校验 `.dmg` 安装包；GitHub Actions 自动并行构建 Windows NSIS 与 macOS Apple Silicon DMG 并汇总生成 `SHA256SUMS.txt`。
+
+### 优化与修复
+- 统一双端 `rclone` 挂载为 `--vfs-cache-mode full` + `--buffer-size 0` + 按需递增分块（`1M` → `32M`），解决 macOS Finder 预览与随机读场景下的读放大卡顿问题。
+- 修复 VFS 稀疏缓存统计虚报问题，macOS 与 Windows 均改为统计真实物理磁盘占用。
+- 增强局域网反向互认发现、控制面强制直连无代理并过滤代理 TUN 虚拟网段（`198.18.0.0/15`），提升多网卡与代理环境下的发现稳定性。
 
 ## [0.1.0] - 2026-12-04
 
@@ -16,5 +30,6 @@
 - LocalSend 风格极简侧边栏与无原生标题栏的沉浸式 Windows 11 圆角窗口。
 - 连接 GitHub Releases 自动检查更新，支持更新日志预览、SHA-256 完整性校验、静默安装与自动重启。
 
-[Unreleased]: https://github.com/mohen-ink/MoMount/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/mohen-ink/MoMount/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/mohen-ink/MoMount/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/mohen-ink/MoMount/releases/tag/v0.1.0
