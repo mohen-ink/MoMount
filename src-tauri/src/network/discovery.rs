@@ -1,12 +1,12 @@
 use std::collections::{HashMap, HashSet};
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use chrono::Utc;
 use get_if_addrs::{get_if_addrs, IfAddr};
-use socket2::{Domain, Protocol, Socket, Type};
+use socket2::{Domain, Protocol, SockRef, Socket, Type};
 use tokio::net::UdpSocket;
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinSet;
@@ -14,6 +14,7 @@ use tokio::task::JoinSet;
 use crate::config;
 use crate::models::{DiscoveryBeacon, ManualPeerConfig, PeerView, PersistedConfig, RemoteShareView};
 use crate::network::control_api;
+use crate::platform;
 
 pub const DISCOVERY_PORT: u16 = 45820;
 pub const MULTICAST_ADDR: Ipv4Addr = Ipv4Addr::new(239, 255, 77, 79);
@@ -56,6 +57,7 @@ pub struct DiscoveryService {
     config_store: Arc<Mutex<PersistedConfig>>,
     peers: Arc<RwLock<HashMap<String, TrackedPeer>>>,
     in_flight_fetches: Arc<Mutex<HashSet<String>>>,
+    recent_incoming_probes: Arc<Mutex<HashMap<String, Instant>>>,
     event_tx: broadcast::Sender<PeerDiscoveredEvent>,
     probe_tx: mpsc::Sender<()>,
     on_changed: StateChangedCallback,
@@ -115,6 +117,7 @@ impl DiscoveryService {
             config_store,
             peers,
             in_flight_fetches: Arc::new(Mutex::new(HashSet::new())),
+            recent_incoming_probes: Arc::new(Mutex::new(HashMap::new())),
             event_tx,
             probe_tx,
             on_changed,
@@ -151,6 +154,7 @@ impl DiscoveryService {
             config_store,
             peers: Arc::new(RwLock::new(HashMap::new())),
             in_flight_fetches: Arc::new(Mutex::new(HashSet::new())),
+            recent_incoming_probes: Arc::new(Mutex::new(HashMap::new())),
             event_tx,
             probe_tx,
             on_changed,
@@ -305,12 +309,66 @@ impl DiscoveryService {
         Ok(())
     }
 
+    /// Reciprocally probes a peer that contacted our local control API, so asymmetric LAN UDP
+    /// (e.g. one-way multicast/broadcast loss or multi-NIC VPN/TUN routing) still discovers both sides.
+    pub fn note_incoming_peer(&self, ip: IpAddr) {
+        let normalized = match ip {
+            IpAddr::V6(v6) => v6
+                .to_ipv4_mapped()
+                .map(IpAddr::V4)
+                .unwrap_or(IpAddr::V6(v6)),
+            other => other,
+        };
+        if normalized.is_loopback() || normalized.is_unspecified() {
+            return;
+        }
+        let remote_ip = normalized.to_string();
+        let now = Instant::now();
+
+        {
+            let mut probes = self
+                .recent_incoming_probes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            probes.retain(|_, seen| now.saturating_duration_since(*seen) < Duration::from_secs(60));
+            if let Some(prev) = probes.get(&remote_ip) {
+                if now.saturating_duration_since(*prev) < INFO_DEBOUNCE {
+                    return;
+                }
+            }
+            probes.insert(remote_ip.clone(), now);
+        }
+
+        let control_port = self
+            .config_store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .settings
+            .control_port;
+        let port = if control_port > 0 { control_port } else { 45821 };
+
+        let svc = self.clone_refs();
+        tokio::spawn(async move {
+            match control_api::fetch_peer_info(&remote_ip, port).await {
+                Ok(info) => {
+                    if info.device_id != svc.beacon_source.own_device_id() {
+                        svc.apply_peer_info(info, remote_ip, port, false, None);
+                    }
+                }
+                Err(err) => {
+                    tracing::debug!("reciprocal peer probe failed for {remote_ip}:{port}: {err}");
+                }
+            }
+        });
+    }
+
     fn clone_refs(&self) -> Self {
         Self {
             beacon_source: Arc::clone(&self.beacon_source),
             config_store: Arc::clone(&self.config_store),
             peers: Arc::clone(&self.peers),
             in_flight_fetches: Arc::clone(&self.in_flight_fetches),
+            recent_incoming_probes: Arc::clone(&self.recent_incoming_probes),
             event_tx: self.event_tx.clone(),
             probe_tx: self.probe_tx.clone(),
             on_changed: Arc::clone(&self.on_changed),
@@ -362,10 +420,23 @@ impl DiscoveryService {
             return;
         };
 
-        let mut targets: Vec<SocketAddrV4> = vec![
-            SocketAddrV4::new(MULTICAST_ADDR, DISCOVERY_PORT),
-            SocketAddrV4::new(Ipv4Addr::BROADCAST, DISCOVERY_PORT),
-        ];
+        let multicast_target = SocketAddrV4::new(MULTICAST_ADDR, DISCOVERY_PORT);
+        let lan_ips = usable_lan_ipv4s();
+        if lan_ips.is_empty() {
+            if let Err(err) = socket.send_to(&payload, multicast_target).await {
+                tracing::trace!("UDP beacon send_to {multicast_target} failed: {err}");
+            }
+        } else {
+            let sock_ref = SockRef::from(socket);
+            for iface_ip in lan_ips {
+                let _ = sock_ref.set_multicast_if_v4(&iface_ip);
+                if let Err(err) = socket.send_to(&payload, multicast_target).await {
+                    tracing::trace!("UDP multicast send via {iface_ip} failed: {err}");
+                }
+            }
+        }
+
+        let mut targets: Vec<SocketAddrV4> = vec![SocketAddrV4::new(Ipv4Addr::BROADCAST, DISCOVERY_PORT)];
 
         for bcast in directed_broadcast_addrs() {
             let addr = SocketAddrV4::new(bcast, DISCOVERY_PORT);
@@ -691,6 +762,8 @@ fn create_discovery_socket() -> anyhow::Result<UdpSocket> {
     socket
         .set_reuse_address(true)
         .context("failed to set SO_REUSEADDR")?;
+    #[cfg(unix)]
+    let _ = socket.set_reuse_port(true);
     socket
         .set_broadcast(true)
         .context("failed to set SO_BROADCAST")?;
@@ -705,14 +778,8 @@ fn create_discovery_socket() -> anyhow::Result<UdpSocket> {
         tracing::warn!("join_multicast_v4 on UNSPECIFIED failed: {err}");
     }
 
-    if let Ok(ifaces) = get_if_addrs() {
-        for iface in ifaces {
-            if let IfAddr::V4(v4) = iface.addr {
-                if !v4.ip.is_loopback() && !v4.ip.is_link_local() && !v4.ip.is_unspecified() {
-                    let _ = socket.join_multicast_v4(&MULTICAST_ADDR, &v4.ip);
-                }
-            }
-        }
+    for ip in usable_lan_ipv4s() {
+        let _ = socket.join_multicast_v4(&MULTICAST_ADDR, &ip);
     }
 
     socket
@@ -720,6 +787,21 @@ fn create_discovery_socket() -> anyhow::Result<UdpSocket> {
         .context("failed to set UDP socket nonblocking")?;
     let std_sock: std::net::UdpSocket = socket.into();
     UdpSocket::from_std(std_sock).context("failed to wrap UdpSocket in tokio")
+}
+
+fn usable_lan_ipv4s() -> Vec<Ipv4Addr> {
+    let Ok(ifaces) = get_if_addrs() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for iface in ifaces {
+        if let IfAddr::V4(v4) = iface.addr {
+            if platform::is_usable_lan_ipv4(v4.ip) && !out.contains(&v4.ip) {
+                out.push(v4.ip);
+            }
+        }
+    }
+    out
 }
 
 fn directed_broadcast_addrs() -> Vec<Ipv4Addr> {
@@ -730,7 +812,7 @@ fn directed_broadcast_addrs() -> Vec<Ipv4Addr> {
     for iface in ifaces {
         if let IfAddr::V4(v4) = iface.addr {
             let ip = v4.ip;
-            if ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() {
+            if !platform::is_usable_lan_ipv4(ip) {
                 continue;
             }
             let ip_u32 = u32::from(ip);

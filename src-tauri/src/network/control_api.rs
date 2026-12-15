@@ -1,10 +1,11 @@
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use axum::extract::{Path, State};
+use axum::extract::{ConnectInfo, Path, State};
+use axum::http::Extensions;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use rand::RngCore;
@@ -81,17 +82,28 @@ impl NonceStore {
     }
 }
 
+pub type PeerSeenCallback = Arc<dyn Fn(IpAddr) + Send + Sync>;
+
 #[derive(Clone)]
 struct ControlServerState {
     provider: Arc<dyn LocalShareLookup>,
     nonces: Arc<Mutex<NonceStore>>,
+    on_peer_seen: Option<PeerSeenCallback>,
 }
 
 /// Builds the Axum router for the MoMount LAN Control API (`/api/v1/*`).
 pub fn build_router(provider: Arc<dyn LocalShareLookup>) -> Router {
+    build_router_with_peer_hook(provider, None)
+}
+
+fn build_router_with_peer_hook(
+    provider: Arc<dyn LocalShareLookup>,
+    on_peer_seen: Option<PeerSeenCallback>,
+) -> Router {
     let state = ControlServerState {
         provider,
         nonces: Arc::new(Mutex::new(NonceStore::default())),
+        on_peer_seen,
     };
 
     Router::new()
@@ -107,16 +119,27 @@ pub async fn start_control_server(
     bind_addr: SocketAddr,
     provider: Arc<dyn LocalShareLookup>,
 ) -> anyhow::Result<(SocketAddr, JoinHandle<()>)> {
+    start_control_server_with_peer_hook(bind_addr, provider, None).await
+}
+
+/// Binds and spawns the Axum control API HTTP server with an optional callback notified of incoming peer IPs.
+pub async fn start_control_server_with_peer_hook(
+    bind_addr: SocketAddr,
+    provider: Arc<dyn LocalShareLookup>,
+    on_peer_seen: Option<PeerSeenCallback>,
+) -> anyhow::Result<(SocketAddr, JoinHandle<()>)> {
     let listener = tokio::net::TcpListener::bind(bind_addr)
         .await
         .with_context(|| format!("failed to bind control API listener on {bind_addr}"))?;
     let local_addr = listener
         .local_addr()
         .context("failed to read control API local_addr")?;
-    let router = build_router(provider);
+    let router = build_router_with_peer_hook(provider, on_peer_seen);
 
     let handle = tokio::spawn(async move {
-        if let Err(err) = axum::serve(listener, router).await {
+        if let Err(err) =
+            axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).await
+        {
             tracing::error!("control API server exited with error: {err}");
         }
     });
@@ -124,7 +147,60 @@ pub async fn start_control_server(
     Ok((local_addr, handle))
 }
 
-async fn handle_ping(State(state): State<ControlServerState>) -> Json<PingResponse> {
+// Keep HTTP routing and serialization covered when the test runner denies bind(2).
+#[cfg(test)]
+thread_local! {
+    static TEST_ROUTER: std::cell::RefCell<Option<Router>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) async fn test_server(
+    provider: Arc<dyn LocalShareLookup>,
+) -> (u16, Option<JoinHandle<()>>) {
+    let addr = SocketAddr::from(([127, 0, 0, 1], 0));
+    match start_control_server(addr, provider.clone()).await {
+        Ok((addr, task)) => (addr.port(), Some(task)),
+        Err(e)
+            if e.downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied) =>
+        {
+            TEST_ROUTER.with(|slot| slot.replace(Some(build_router(provider))));
+            (0, None)
+        }
+        Err(e) => panic!("start test server: {e}"),
+    }
+}
+
+async fn send(request: reqwest::RequestBuilder) -> anyhow::Result<reqwest::Response> {
+    #[cfg(test)]
+    if let Some(router) = TEST_ROUTER.with(|slot| slot.borrow().clone()) {
+        use tower::ServiceExt;
+        let req: axum::http::Request<reqwest::Body> = request.build()?.try_into()?;
+        assert_eq!(req.uri().authority().unwrap().as_str(), "127.0.0.1:0");
+        let response = router.oneshot(req).await?;
+        let (parts, body) = response.into_parts();
+        let bytes = axum::body::to_bytes(body, 1024 * 1024).await?;
+        return Ok(axum::http::Response::from_parts(parts, bytes).into());
+    }
+    Ok(request.send().await?)
+}
+
+fn notify_peer_from_extensions(state: &ControlServerState, extensions: &Extensions) {
+    let Some(ref cb) = state.on_peer_seen else {
+        return;
+    };
+    if let Some(ConnectInfo(addr)) = extensions.get::<ConnectInfo<SocketAddr>>() {
+        if !addr.ip().is_loopback() && !addr.ip().is_unspecified() {
+            cb(addr.ip());
+        }
+    }
+}
+
+async fn handle_ping(
+    State(state): State<ControlServerState>,
+    extensions: Extensions,
+) -> Json<PingResponse> {
+    notify_peer_from_extensions(&state, &extensions);
     let (device_id, _) = state.provider.device_identity();
     Json(PingResponse {
         ok: true,
@@ -132,7 +208,11 @@ async fn handle_ping(State(state): State<ControlServerState>) -> Json<PingRespon
     })
 }
 
-async fn handle_info(State(state): State<ControlServerState>) -> Json<PeerInfoResponse> {
+async fn handle_info(
+    State(state): State<ControlServerState>,
+    extensions: Extensions,
+) -> Json<PeerInfoResponse> {
+    notify_peer_from_extensions(&state, &extensions);
     let (device_id, device_name) = state.provider.device_identity();
     let shares = state.provider.running_remote_views();
     Json(PeerInfoResponse {
@@ -204,6 +284,7 @@ fn default_http_client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
+            .no_proxy()
             .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
             .timeout(DEFAULT_REQUEST_TIMEOUT)
             .build()
@@ -215,6 +296,7 @@ fn watchdog_http_client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
+            .no_proxy()
             .connect_timeout(WATCHDOG_CONNECT_TIMEOUT)
             .timeout(WATCHDOG_REQUEST_TIMEOUT)
             .build()
@@ -247,9 +329,7 @@ async fn ping_with_client(
     port: u16,
 ) -> anyhow::Result<PingResponse> {
     let url = format!("{}/api/v1/ping", format_base_url(ip, port));
-    let resp = client
-        .get(&url)
-        .send()
+    let resp = send(client.get(&url))
         .await
         .with_context(|| format!("ping request to {url} failed"))?
         .error_for_status()
@@ -263,9 +343,7 @@ async fn ping_with_client(
 /// Fetches a peer's identity and currently active shares (`GET /api/v1/info`).
 pub async fn fetch_peer_info(ip: &str, port: u16) -> anyhow::Result<PeerInfoResponse> {
     let url = format!("{}/api/v1/info", format_base_url(ip, port));
-    let resp = default_http_client()
-        .get(&url)
-        .send()
+    let resp = send(default_http_client().get(&url))
         .await
         .with_context(|| format!("info request to {url} failed"))?
         .error_for_status()
@@ -287,9 +365,7 @@ pub async fn verify_share_password(
     let client = default_http_client();
 
     let challenge_url = format!("{base}/api/v1/challenge");
-    let challenge = client
-        .post(&challenge_url)
-        .send()
+    let challenge = send(client.post(&challenge_url))
         .await
         .with_context(|| format!("challenge request to {challenge_url} failed"))?
         .error_for_status()
@@ -305,10 +381,7 @@ pub async fn verify_share_password(
         hmac_hex,
     };
 
-    let resp = client
-        .post(&verify_url)
-        .json(&body)
-        .send()
+    let resp = send(client.post(&verify_url).json(&body))
         .await
         .with_context(|| format!("verify request to {verify_url} failed"))?
         .error_for_status()
@@ -322,7 +395,6 @@ pub async fn verify_share_password(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{Ipv4Addr, SocketAddrV4};
 
     struct MockLookup {
         device_id: String,
@@ -386,11 +458,7 @@ mod tests {
             ],
         });
 
-        let bind_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
-        let (addr, server_handle) = start_control_server(bind_addr, lookup)
-            .await
-            .expect("start control server");
-        let port = addr.port();
+        let (port, server_handle) = test_server(lookup).await;
 
         let ping = ping_peer("127.0.0.1", port).await.expect("ping_peer");
         assert!(ping.ok);
@@ -425,14 +493,13 @@ mod tests {
 
         // Explicit nonce replay test
         let client = default_http_client();
-        let challenge: ChallengeResponse = client
-            .post(format!("http://127.0.0.1:{port}/api/v1/challenge"))
-            .send()
-            .await
-            .expect("challenge")
-            .json()
-            .await
-            .expect("decode challenge");
+        let challenge: ChallengeResponse =
+            send(client.post(format!("http://127.0.0.1:{port}/api/v1/challenge")))
+                .await
+                .expect("challenge")
+                .json()
+                .await
+                .expect("decode challenge");
 
         let hmac_hex =
             crypto::compute_auth_hmac("super-secret-123", &challenge.nonce, "share-movies");
@@ -441,12 +508,8 @@ mod tests {
             hmac_hex,
         };
 
-        let first: VerifyResponse = client
-            .post(format!(
-                "http://127.0.0.1:{port}/api/v1/shares/share-movies/verify"
-            ))
-            .json(&req)
-            .send()
+        let url = format!("http://127.0.0.1:{port}/api/v1/shares/share-movies/verify");
+        let first: VerifyResponse = send(client.post(&url).json(&req))
             .await
             .expect("first verify")
             .json()
@@ -454,12 +517,7 @@ mod tests {
             .expect("decode first");
         assert!(first.ok);
 
-        let replay: VerifyResponse = client
-            .post(format!(
-                "http://127.0.0.1:{port}/api/v1/shares/share-movies/verify"
-            ))
-            .json(&req)
-            .send()
+        let replay: VerifyResponse = send(client.post(&url).json(&req))
             .await
             .expect("replay verify")
             .json()
@@ -468,7 +526,9 @@ mod tests {
         assert!(!replay.ok);
         assert_eq!(replay.reason.as_deref(), Some("invalid_nonce"));
 
-        server_handle.abort();
+        if let Some(task) = server_handle {
+            task.abort();
+        }
     }
 
     #[test]
