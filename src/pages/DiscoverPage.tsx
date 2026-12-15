@@ -24,6 +24,7 @@ import {
   extractErrorMessage,
   isInvalidPasswordError,
   isWinFspMissingError,
+  mountLabel,
   localizeBackendError,
 } from "../services/api";
 import type {
@@ -37,6 +38,7 @@ import type { ToastType } from "../components/Toast";
 interface DiscoverPageProps {
   peers: PeerView[];
   mounts: MountStatusView[];
+  isMac: boolean;
   winfspInstalled: boolean;
   onRequestMount: (peer: PeerView, share: RemoteShareView) => void;
   onRequestReconnectWithPassword: (mount: MountStatusView) => void;
@@ -49,6 +51,7 @@ interface DiscoverPageProps {
 export function DiscoverPage({
   peers,
   mounts,
+  isMac,
   winfspInstalled,
   onRequestMount,
   onRequestReconnectWithPassword,
@@ -115,7 +118,7 @@ export function DiscoverPage({
       onToast(
         "success",
         fmt(t.discover.toast.unmounted, {
-          drive: mount.driveLetter.replace(":", "").toUpperCase(),
+          drive: mountLabel(mount, isMac),
         })
       );
     } catch (err) {
@@ -136,16 +139,16 @@ export function DiscoverPage({
     }
     setMountBusy(mount.mountId, true);
     try {
-      await api.reconnectMount(mount.mountId);
+      const connected = await api.reconnectMount(mount.mountId);
       await onRefreshState();
       onToast(
         "success",
         fmt(t.discover.toast.reconnected, {
-          drive: mount.driveLetter.replace(":", "").toUpperCase(),
+          drive: mountLabel(connected, isMac),
         })
       );
     } catch (err) {
-      if (isWinFspMissingError(err)) {
+      if (!isMac && isWinFspMissingError(err)) {
         onOpenWinFspModal();
       } else if (isInvalidPasswordError(err)) {
         onRequestReconnectWithPassword(mount);
@@ -298,7 +301,7 @@ export function DiscoverPage({
 
           <div className="grid gap-3">
             {mounts.map((mount) => {
-              const drive = mount.driveLetter.replace(":", "").toUpperCase();
+              const drive = isMac ? mount.mountPath ?? "" : mount.driveLetter.replace(":", "").toUpperCase();
               const busy = Boolean(busyMountIds[mount.mountId]);
               const isMounted = mount.state === "mounted";
               const isAuthFailed = mount.state === "authFailed";
@@ -323,7 +326,7 @@ export function DiscoverPage({
                               : "bg-slate-100 text-slate-500 dark:bg-white/[0.07] dark:text-slate-400"
                       }`}
                     >
-                      {drive}:
+                      {isMac ? <Folder className="h-6 w-6" /> : drive + ":"}
                     </div>
 
                     <div className="min-w-0 flex-1">
@@ -351,6 +354,11 @@ export function DiscoverPage({
                         )}
                       </div>
 
+                      {isMac && drive && (
+                        <div title={drive} className="mt-1 truncate text-xs text-slate-500 dark:text-slate-400">
+                          {drive}
+                        </div>
+                      )}
                       {mount.error && (
                         <div className="mt-1 truncate text-[11.5px] text-rose-600 dark:text-rose-400">
                           {localizeBackendError(mount.error, locale)}
@@ -369,7 +377,7 @@ export function DiscoverPage({
                         className="inline-flex items-center gap-1.5 rounded-xl bg-teal-600 px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-teal-700 disabled:opacity-50 dark:bg-teal-500 dark:text-slate-950 dark:hover:bg-teal-400"
                       >
                         <FolderOpen className="h-3.5 w-3.5" />
-                        {t.discover.openDrive}
+                        {isMac ? t.discover.openFinder : t.discover.openDrive}
                       </button>
                     )}
 
@@ -553,7 +561,7 @@ export function DiscoverPage({
                         );
                         const isCurrentlyMounted =
                           existingMount?.state === "mounted";
-                        const driveLetter = existingMount?.driveLetter
+                        const driveLetter = isMac ? existingMount?.mountPath : existingMount?.driveLetter
                           .replace(":", "")
                           .toUpperCase();
 
@@ -593,7 +601,7 @@ export function DiscoverPage({
                                 className="tabular-nums inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-1.5 text-xs font-semibold text-emerald-700 transition-colors hover:bg-emerald-500/18 dark:border-emerald-400/25 dark:bg-emerald-400/12 dark:text-emerald-300 dark:hover:bg-emerald-400/20"
                               >
                                 <HardDrive className="h-3.5 w-3.5" />
-                                {fmt(t.discover.mountedAt, { drive: driveLetter })}
+                                {isMac ? t.discover.openFinder : fmt(t.discover.mountedAt, { drive: driveLetter })}
                                 <ArrowUpRight className="h-3.5 w-3.5" />
                               </button>
                             ) : (

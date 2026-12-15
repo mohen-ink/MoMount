@@ -20,12 +20,12 @@ function RestoreIcon({ className }: { className?: string }) {
   );
 }
 
-export function TitleBar() {
+export function TitleBar({ isMac }: { isMac: boolean }) {
   const { t } = useI18n();
   const [maximized, setMaximized] = useState(false);
 
   useEffect(() => {
-    if (!isTauriRuntime()) return;
+    if (isMac || !isTauriRuntime()) return;
     const win = getCurrentWindow();
     let active = true;
     let unlisten: (() => void) | null = null;
@@ -57,7 +57,7 @@ export function TitleBar() {
       active = false;
       unlisten?.();
     };
-  }, []);
+  }, [isMac]);
 
   const handleMinimize = () => {
     if (!isTauriRuntime()) return;
@@ -84,7 +84,7 @@ export function TitleBar() {
       />
 
       {/* Native-ergonomic Windows 11 window controls */}
-      <div className="flex h-full shrink-0 items-center">
+      {!isMac && <div className="flex h-full shrink-0 items-center">
         <button
           type="button"
           onClick={handleMinimize}
@@ -118,7 +118,7 @@ export function TitleBar() {
         >
           <X className="h-3.5 w-3.5" strokeWidth={1.8} />
         </button>
-      </div>
+      </div>}
     </header>
   );
 }

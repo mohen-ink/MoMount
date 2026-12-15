@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, Download, X, Loader2 } from "lucide-react";
 import { I18nProvider, useI18n } from "./i18n";
-import { api, extractErrorMessage } from "./services/api";
+import { api, extractErrorMessage, initialPlatform, mountLabel } from "./services/api";
 import type {
   AppStateSnapshot,
   LocalShareView,
@@ -35,6 +35,7 @@ const INITIAL_FALLBACK_STATE: AppStateSnapshot = {
     language: "zh-CN",
   },
   systemStatus: {
+    ...initialPlatform,
     appVersion: "0.1.0",
     winfspInstalled: true,
     winfspVersion: null,
@@ -78,6 +79,8 @@ function AppShell({
   onRefreshState: () => Promise<void>;
 }) {
   const { t, fmt } = useI18n();
+  const isMac = state.systemStatus.platform === "macos";
+  const needsWinFsp = !isMac && !state.systemStatus.winfspInstalled;
   const [activeTab, setActiveTab] = useState<NavTab>("discover");
   const [bannerDismissed, setBannerDismissed] = useState(false);
 
@@ -165,24 +168,24 @@ function AppShell({
 
   const handleRequestMount = useCallback(
     (peer: PeerView, share: RemoteShareView) => {
-      if (!state.systemStatus.winfspInstalled) {
+      if (needsWinFsp) {
         setWinfspOpen(true);
         return;
       }
       setMountTarget({ mode: "mount", peer, share });
     },
-    [state.systemStatus.winfspInstalled]
+    [needsWinFsp]
   );
 
   const handleRequestReconnectWithPassword = useCallback(
     (mount: MountStatusView) => {
-      if (!state.systemStatus.winfspInstalled) {
+      if (needsWinFsp) {
         setWinfspOpen(true);
         return;
       }
       setMountTarget({ mode: "reconnect", mount });
     },
-    [state.systemStatus.winfspInstalled]
+    [needsWinFsp]
   );
 
   const handleOpenCreateShare = useCallback(
@@ -209,7 +212,7 @@ function AppShell({
   const handleOpenUpdateModal = useCallback(() => setUpdateModalOpen(true), []);
 
   const showWinFspBanner =
-    !loading && !state.systemStatus.winfspInstalled && !bannerDismissed;
+    !loading && needsWinFsp && !bannerDismissed;
 
   return (
     <div className="flex h-full w-full overflow-hidden bg-[#F6F7F9] text-slate-900 dark:bg-[#111318] dark:text-slate-100">
@@ -226,7 +229,7 @@ function AppShell({
       />
 
       <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        <TitleBar />
+        <TitleBar isMac={isMac} />
 
         {/* Optional dismissible WinFsp missing banner */}
         {showWinFspBanner && (
@@ -277,7 +280,8 @@ function AppShell({
               <DiscoverPage
                 peers={state.peers}
                 mounts={state.mounts}
-                winfspInstalled={state.systemStatus.winfspInstalled}
+                isMac={isMac}
+                winfspInstalled={!needsWinFsp}
                 onRequestMount={handleRequestMount}
                 onRequestReconnectWithPassword={
                   handleRequestReconnectWithPassword
@@ -289,6 +293,7 @@ function AppShell({
               />
             ) : activeTab === "shares" ? (
               <SharesPage
+                isMac={isMac}
                 shares={state.localShares}
                 onOpenCreateShare={handleOpenCreateShare}
                 onOpenEditShare={handleOpenEditShare}
@@ -314,6 +319,8 @@ function AppShell({
 
       {/* Modals */}
       <MountModal
+        isMac={isMac}
+        mountsRoot={state.systemStatus.defaultMountsRoot}
         target={mountTarget}
         onClose={handleCloseMountModal}
         onRequireWinFsp={handleOpenWinFspModal}
@@ -327,13 +334,14 @@ function AppShell({
               wasReconnect
                 ? t.discover.toast.reconnected
                 : t.discover.toast.mounted,
-              { drive: mounted.driveLetter.replace(":", "").toUpperCase() }
+              { drive: mountLabel(mounted, isMac) }
             )
           );
         }}
       />
 
       <ShareModal
+        isMac={isMac}
         initial={shareModal}
         onClose={handleCloseShareModal}
         onSaved={async (share, isEdit) => {
@@ -361,12 +369,12 @@ function AppShell({
         }}
       />
 
-      <WinFspModal
+      {!isMac && <WinFspModal
         open={winfspOpen}
         systemStatus={state.systemStatus}
         onClose={handleCloseWinFspModal}
         onInstalled={onRefreshState}
-      />
+      />}
 
       <UpdateModal
         open={updateModalOpen}

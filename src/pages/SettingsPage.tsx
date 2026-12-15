@@ -57,6 +57,7 @@ export function SettingsPage({
   const [savedNameTick, setSavedNameTick] = useState(false);
   const [rechecking, setRechecking] = useState(false);
   const [clearingCache, setClearingCache] = useState(false);
+  const isMac = systemStatus.platform === "macos";
   const [openingFirewall, setOpeningFirewall] = useState(false);
   const [copiedIp, setCopiedIp] = useState<string | null>(null);
 
@@ -368,7 +369,12 @@ export function SettingsPage({
           {t.settings.diagnostics.title}
         </h2>
         <div className="divide-y divide-slate-100 rounded-2xl border border-slate-200/85 bg-white shadow-2xs dark:divide-white/[0.06] dark:border-white/[0.08] dark:bg-[#191C23]">
-          {/* WinFsp Status */}
+          {isMac ? (
+            <div className="flex items-center gap-3 p-4 text-[13.5px] font-medium">
+              <HardDrive className="h-4.5 w-4.5" />
+              {t.settings.diagnostics.nfsEngine}
+            </div>
+          ) : (
           <div className="flex flex-wrap items-center justify-between gap-3 p-4">
             <div className="flex items-center gap-3">
               <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-slate-100 text-slate-600 dark:bg-white/[0.06] dark:text-slate-300">
@@ -420,6 +426,7 @@ export function SettingsPage({
               )}
             </div>
           </div>
+          )}
 
           {/* Rclone Sidecar Status */}
           <div className="flex flex-wrap items-center justify-between gap-3 p-4">
@@ -490,7 +497,7 @@ export function SettingsPage({
               </div>
               <div className="min-w-0">
                 <div className="text-[13.5px] font-medium text-slate-900 dark:text-white">
-                  {t.settings.diagnostics.firewall}
+                  {isMac ? t.settings.diagnostics.ports : t.settings.diagnostics.firewall}
                 </div>
                 <div className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
                   {fmt(t.settings.diagnostics.firewallDesc, {
@@ -500,7 +507,7 @@ export function SettingsPage({
               </div>
             </div>
 
-            <button
+            {!isMac && <button
               type="button"
               disabled={openingFirewall}
               onClick={handleFirewallHelper}
@@ -508,7 +515,7 @@ export function SettingsPage({
             >
               <Shield className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
               {t.settings.diagnostics.firewallBtn}
-            </button>
+            </button>}
           </div>
 
           {/* Local IP addresses */}

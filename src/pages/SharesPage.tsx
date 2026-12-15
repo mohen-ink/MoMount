@@ -15,6 +15,7 @@ import type { LocalDriveInfo, LocalShareView } from "../types/ipc";
 import type { ToastType } from "../components/Toast";
 
 interface SharesPageProps {
+  isMac: boolean;
   shares: LocalShareView[];
   onOpenCreateShare: (prefillPath?: string, prefillName?: string) => void;
   onOpenEditShare: (share: LocalShareView) => void;
@@ -27,6 +28,7 @@ function normalizePathKey(p: string): string {
 }
 
 export function SharesPage({
+  isMac,
   shares,
   onOpenCreateShare,
   onOpenEditShare,
@@ -40,11 +42,12 @@ export function SharesPage({
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   useEffect(() => {
+    if (isMac) return;
     api
       .listLocalDrives()
       .then(setDrives)
       .catch(() => setDrives([]));
-  }, []);
+  }, [isMac]);
 
   useEffect(() => {
     let active = true;
@@ -160,7 +163,7 @@ export function SharesPage({
       </div>
 
       {/* Quick-pick Local Drives Bar */}
-      {drives.length > 0 && (
+      {!isMac && drives.length > 0 && (
         <section className="space-y-2.5">
           <div className="flex items-baseline justify-between">
             <h2 className="text-xs font-semibold tracking-wider text-slate-500 uppercase dark:text-slate-400">
@@ -268,7 +271,7 @@ export function SharesPage({
               {t.shares.emptyTitle}
             </h3>
             <p className="mt-1.5 max-w-md text-xs leading-relaxed text-slate-500 dark:text-slate-400">
-              {t.shares.emptyDesc}
+              {isMac ? t.shares.macEmpty : t.shares.emptyDesc}
             </p>
             <button
               type="button"

@@ -22,6 +22,7 @@ export interface ShareModalInitial {
 }
 
 interface ShareModalProps {
+  isMac: boolean;
   initial: ShareModalInitial | null;
   onClose: () => void;
   onSaved: (share: LocalShareView, isEdit: boolean) => void;
@@ -36,7 +37,7 @@ function deriveNameFromPath(path: string): string {
   return parts[parts.length - 1] ?? "";
 }
 
-export function ShareModal({ initial, onClose, onSaved }: ShareModalProps) {
+export function ShareModal({ isMac, initial, onClose, onSaved }: ShareModalProps) {
   const { t } = useI18n();
   const [path, setPath] = useState("");
   const [name, setName] = useState("");
@@ -186,7 +187,7 @@ export function ShareModal({ initial, onClose, onSaved }: ShareModalProps) {
                     setName(deriveNameFromPath(val.trim()));
                   }
                 }}
-                placeholder={t.modals.share.pathPlaceholder}
+                placeholder={isMac ? t.shares.pickFolder : t.modals.share.pathPlaceholder}
                 className="min-w-0 flex-1 rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-teal-500 focus:ring-2 focus:ring-teal-500/20 focus:outline-none disabled:bg-slate-100 disabled:text-slate-500 dark:border-white/10 dark:bg-[#13161C] dark:text-white dark:placeholder:text-slate-500 dark:disabled:bg-white/[0.04] dark:disabled:text-slate-400"
               />
               {!isEdit && (
@@ -248,7 +249,7 @@ export function ShareModal({ initial, onClose, onSaved }: ShareModalProps) {
               </button>
             </div>
             <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
-              {t.modals.share.passwordHint}
+              {isMac ? t.modals.share.macPasswordHint : t.modals.share.passwordHint}
             </p>
           </div>
 

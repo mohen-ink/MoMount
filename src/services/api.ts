@@ -19,6 +19,17 @@ import type {
   WinFspInstallProgress,
 } from "../types/ipc";
 
+const macPreview = /Macintosh|MacIntel/.test(navigator.userAgent + navigator.platform);
+export const initialPlatform = {
+  platform: macPreview ? "macos" : "windows",
+  mountBackend: macPreview ? "nfsmount" : "winfsp",
+  defaultMountsRoot: macPreview ? "~/MoMount" : null,
+} as const;
+
+export function mountLabel(mount: MountStatusView, isMac: boolean): string {
+  return isMac ? mount.mountPath || mount.shareName : mount.driveLetter.replace(":", "").toUpperCase() + ":";
+}
+
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
@@ -61,6 +72,15 @@ export function localizeBackendError(err: unknown, locale: string): string {
       ? "WinFsp virtual filesystem driver is not installed."
       : "尚未安装 WinFsp 虚拟磁盘驱动";
   }
+  if (upper.includes("MOUNT_PATH_IN_USE")) {
+    return isEn ? "This folder is already mounted." : "该目录已被挂载";
+  }
+  if (upper.includes("MOUNT_PATH_NOT_EMPTY")) {
+    return isEn ? "Choose an empty folder." : "请选择空目录";
+  }
+  if (upper.includes("INVALID_MOUNT_PATH")) {
+    return isEn ? "Choose an absolute folder path without a symlink." : "请选择非符号链接的绝对目录";
+  }
   if (upper.includes("DRIVE_IN_USE")) {
     return isEn
       ? "This drive letter is already in use. Please choose another."
@@ -93,6 +113,7 @@ let mockState: AppStateSnapshot = {
     language: "zh-CN",
   },
   systemStatus: {
+    ...initialPlatform,
     appVersion: "0.1.0",
     winfspInstalled: true,
     winfspVersion: "2.0.23075",
@@ -179,7 +200,8 @@ let mockState: AppStateSnapshot = {
       shareName: "4K 电影库",
       ip: "192.168.1.88",
       controlPort: 45821,
-      driveLetter: "Z",
+      driveLetter: macPreview ? "" : "Z",
+      mountPath: macPreview ? "~/MoMount/Movies" : null,
       state: "mounted",
       autoMount: true,
       isManual: false,
@@ -428,6 +450,7 @@ export const api = {
       shareName: input.shareName,
       ip: input.ip,
       controlPort: input.controlPort,
+      mountPath: input.mountPath,
       driveLetter: input.driveLetter.replace(":", "").toUpperCase(),
       state: "mounted",
       autoMount: input.autoMount,
@@ -621,7 +644,7 @@ export const api = {
       });
       return typeof selected === "string" ? selected : null;
     }
-    return "D:\\SharedFolder";
+    return macPreview ? "/Users/Shared/Folder" : "D:\\SharedFolder";
   },
 
   async onStateChanged(

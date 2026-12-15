@@ -171,6 +171,7 @@ export function UpdateModal({ open, update, onClose }: UpdateModalProps) {
     await api.openExternalUrl(update.releaseUrl).catch(() => {});
   };
 
+  const isDmg = update.assetName?.toLowerCase().endsWith(".dmg");
   const publishedDate = update.publishedAt
     ? new Date(update.publishedAt).toLocaleDateString()
     : null;
@@ -179,7 +180,9 @@ export function UpdateModal({ open, update, onClose }: UpdateModalProps) {
     if (!progress) return "";
     if (progress.stage === "downloading") return t.modals.update.stageDownloading;
     if (progress.stage === "verifying") return t.modals.update.stageVerifying;
-    if (progress.stage === "installing") return t.modals.update.stageInstalling;
+    if (progress.stage === "installing") {
+      return isDmg ? t.modals.update.stageOpeningDmg : t.modals.update.stageInstalling;
+    }
     return progress.message;
   })();
 
@@ -197,7 +200,7 @@ export function UpdateModal({ open, update, onClose }: UpdateModalProps) {
                 {t.modals.update.title}
               </h2>
               <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                {t.modals.update.subtitle}
+                {isDmg ? t.modals.update.subtitleDmg : t.modals.update.subtitle}
               </p>
             </div>
           </div>

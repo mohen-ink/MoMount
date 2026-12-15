@@ -71,7 +71,7 @@ export function Sidebar({
       {/* LocalSend-inspired clean typographic wordmark (no icon, draggable) */}
       <div
         data-tauri-drag-region
-        className="flex items-center justify-center pt-9 pb-7 select-none"
+        className={`flex items-center justify-center pb-7 select-none ${systemStatus.platform === "macos" ? "pt-12" : "pt-9"}`}
       >
         <span
           data-tauri-drag-region
@@ -172,7 +172,7 @@ export function Sidebar({
           </div>
         </div>
 
-        <div className="mt-2.5 border-t border-teal-950/[0.06] pt-2.5 dark:border-white/[0.06]">
+        {systemStatus.platform === "windows" && <div className="mt-2.5 border-t border-teal-950/[0.06] pt-2.5 dark:border-white/[0.06]">
           {systemStatus.winfspInstalled ? (
             <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-emerald-700 dark:text-emerald-400">
               <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
@@ -193,7 +193,7 @@ export function Sidebar({
               </span>
             </button>
           )}
-        </div>
+        </div>}
       </div>
     </aside>
   );

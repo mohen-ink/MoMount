@@ -58,6 +58,7 @@ export interface MountStatusView {
   ip: string;
   controlPort: number;
   driveLetter: string;
+  mountPath?: string | null;
   state: MountState;
   autoMount: boolean;
   isManual: boolean;
@@ -77,6 +78,9 @@ export interface LocalDriveInfo {
 }
 
 export interface SystemStatus {
+  platform: "windows" | "macos";
+  mountBackend: "winfsp" | "nfsmount";
+  defaultMountsRoot: string | null;
   appVersion: string;
   winfspInstalled: boolean;
   winfspVersion: string | null;
@@ -125,6 +129,7 @@ export interface MountShareInput {
   ip: string;
   controlPort: number;
   driveLetter: string;
+  mountPath?: string | null;
   password: string;
   rememberPassword: boolean;
   autoMount: boolean;
