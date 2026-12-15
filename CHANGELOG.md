@@ -6,6 +6,12 @@
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-15
+
+### 修复
+- 修复 Windows 端点击「一键更新」后程序静默退出却未拉起安装程序的问题：移除隐藏 PowerShell 中转，改为通过 Win32 `ShellExecuteW` 直接启动 NSIS 安装包并传入 Tauri 原生 `/P /UPDATE /R` 参数（显示简洁自动安装进度条、覆盖升级并自动重启新版）。
+- 启动时自动清理上次更新遗留在系统临时目录中的过期安装包文件（`MoMount-Update-*.exe` / `.dmg`）。
+
 ## [0.1.1] - 2026-12-15
 
 ### 新增
@@ -30,6 +36,7 @@
 - LocalSend 风格极简侧边栏与无原生标题栏的沉浸式 Windows 11 圆角窗口。
 - 连接 GitHub Releases 自动检查更新，支持更新日志预览、SHA-256 完整性校验、静默安装与自动重启。
 
-[Unreleased]: https://github.com/mohen-ink/MoMount/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/mohen-ink/MoMount/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/mohen-ink/MoMount/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/mohen-ink/MoMount/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/mohen-ink/MoMount/releases/tag/v0.1.0

@@ -1,6 +1,6 @@
 [package]
 name = "momount"
-version = "0.1.1"
+version = "0.1.2"
 description = "LAN Drive Sharing & Virtual Mounting for Windows and macOS"
 authors = ["MoMount"]
 edition = "2021"
