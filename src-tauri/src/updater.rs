@@ -1,4 +1,5 @@
 use std::cmp::Ordering;
+#[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -8,10 +9,12 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
+#[cfg(target_os = "windows")]
 use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, DETACHED_PROCESS};
 
 use crate::models::{UpdateCheckResult, UpdateProgress};
-use crate::win_platform;
+#[cfg(target_os = "windows")]
+use crate::platform;
 
 pub const GITHUB_REPO_OWNER: &str = "mohen-ink";
 pub const GITHUB_REPO_NAME: &str = "MoMount";
@@ -122,7 +125,13 @@ fn normalize_version_str(raw: &str) -> String {
     raw.trim().trim_start_matches(['v', 'V']).to_string()
 }
 
-fn select_installer_asset(assets: &[GitHubAsset]) -> Option<&GitHubAsset> {
+#[cfg(target_os = "windows")]
+use select_windows_installer_asset as select_installer_asset;
+#[cfg(target_os = "macos")]
+use select_macos_installer_asset as select_installer_asset;
+
+#[cfg(any(test, target_os = "windows"))]
+fn select_windows_installer_asset(assets: &[GitHubAsset]) -> Option<&GitHubAsset> {
     // Prefer NSIS x64 setup exe, then any setup exe, then any non-sig .exe
     assets
         .iter()
@@ -141,6 +150,36 @@ fn select_installer_asset(assets: &[GitHubAsset]) -> Option<&GitHubAsset> {
                 .iter()
                 .find(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
         })
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn select_macos_installer_asset(assets: &[GitHubAsset]) -> Option<&GitHubAsset> {
+    assets
+        .iter()
+        .filter_map(|asset| {
+            let name = asset.name.to_ascii_lowercase();
+            if !name.ends_with(".dmg") {
+                return None;
+            }
+            let priority = if name.contains("aarch64") || name.contains("arm64") {
+                0
+            } else if name.contains("universal") {
+                1
+            } else {
+                2
+            };
+            Some((priority, asset))
+        })
+        .min_by_key(|&(priority, _)| priority)
+        .map(|(_, asset)| asset)
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn valid_dmg_download(downloaded: u64, header: &[u8]) -> bool {
+    let header = header.trim_ascii_start().to_ascii_lowercase();
+    downloaded >= MIN_INSTALLER_BYTES
+        && !header.starts_with(b"<html")
+        && !header.starts_with(b"<!doctype")
 }
 
 fn find_sha256_for_asset(checksums_text: &str, asset_name: &str) -> Option<String> {
@@ -276,7 +315,7 @@ fn is_allowed_download_url(url: &str) -> bool {
         || url.starts_with("https://release-assets.githubusercontent.com/")
 }
 
-/// Downloads the Windows installer for `update`, verifies SHA-256 & PE header, and returns its temp path.
+/// Downloads and verifies the platform installer, returning its temporary path.
 pub async fn download_update_installer<F>(
     update: &UpdateCheckResult,
     on_progress: F,
@@ -284,11 +323,16 @@ pub async fn download_update_installer<F>(
 where
     F: Fn(UpdateProgress) + Send + Sync,
 {
+    #[cfg(target_os = "windows")]
+    let (platform, extension, installing) = ("Windows", "exe", "校验通过，正在准备静默安装并重启 MoMount...");
+    #[cfg(target_os = "macos")]
+    let (platform, extension, installing) = ("macOS", "dmg", "校验通过，正在打开安装包（DMG）...");
+
     let download_url = update
         .download_url
         .as_deref()
         .filter(|u| !u.trim().is_empty())
-        .ok_or_else(|| anyhow::anyhow!("该版本未包含 Windows 安装包，请前往 GitHub Release 页面手动下载"))?;
+        .ok_or_else(|| anyhow::anyhow!("该版本未包含 {platform} 安装包，请前往 GitHub Release 页面手动下载"))?;
 
     if !is_allowed_download_url(download_url) {
         anyhow::bail!("非预期的更新下载地址：{download_url}");
@@ -334,7 +378,7 @@ where
         .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' })
         .collect();
     let installer_path = std::env::temp_dir().join(format!(
-        "MoMount-Update-{safe_ver}-{}.exe",
+        "MoMount-Update-{safe_ver}-{}.{extension}",
         Uuid::new_v4().simple()
     ));
 
@@ -345,19 +389,16 @@ where
         let mut hasher = Sha256::new();
         let mut downloaded: u64 = 0;
         let mut last_pct: u8 = 1;
-        let mut first_two = [0u8; 2];
-        let mut first_len = 0usize;
+        const HEADER_BYTES: usize = 512;
+        let mut header = Vec::with_capacity(HEADER_BYTES);
 
         while let Some(chunk) = resp
             .chunk()
             .await
             .context("下载更新包过程中连接中断")?
         {
-            if first_len < 2 {
-                let take = (2 - first_len).min(chunk.len());
-                first_two[first_len..first_len + take].copy_from_slice(&chunk[..take]);
-                first_len += take;
-            }
+            let take = (HEADER_BYTES - header.len()).min(chunk.len());
+            header.extend_from_slice(&chunk[..take]);
             hasher.update(&chunk);
             file.write_all(&chunk)
                 .await
@@ -390,7 +431,12 @@ where
 
         file.flush().await.context("刷新更新包缓冲失败")?;
 
-        if downloaded < MIN_INSTALLER_BYTES || first_len < 2 || &first_two != b"MZ" {
+        #[cfg(target_os = "macos")]
+        if !valid_dmg_download(downloaded, &header) {
+            anyhow::bail!("下载的文件不是有效的 macOS 安装包");
+        }
+        #[cfg(target_os = "windows")]
+        if downloaded < MIN_INSTALLER_BYTES || !header.starts_with(b"MZ") {
             anyhow::bail!("下载的文件不是有效的 Windows 安装程序");
         }
 
@@ -428,15 +474,16 @@ where
         98,
         total_bytes,
         total_bytes,
-        "校验通过，正在准备静默安装并重启 MoMount...".to_string(),
+        installing.to_string(),
     );
 
     Ok(installer_path)
 }
 
+#[cfg(target_os = "windows")]
 /// Spawns a detached helper script that waits for the current MoMount process to exit,
 /// runs the NSIS installer silently (`/S`), relaunches the updated application, and deletes the temp file.
-pub fn spawn_silent_installer_and_relaunch(
+pub fn launch_installer(
     installer_path: &Path,
     current_pid: u32,
     relaunch_exe: &Path,
@@ -467,7 +514,7 @@ pub fn spawn_silent_installer_and_relaunch(
          Remove-Item -LiteralPath $installer -Force -ErrorAction SilentlyContinue"
     );
 
-    let encoded = win_platform::encode_ps_utf16le(&ps_script);
+    let encoded = platform::encode_ps_utf16le(&ps_script);
 
     std::process::Command::new("powershell.exe")
         .args([
@@ -484,6 +531,20 @@ pub fn spawn_silent_installer_and_relaunch(
         .spawn()
         .context("无法启动更新安装程序")?;
 
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub fn launch_installer(
+    installer_path: &Path,
+    _current_pid: u32,
+    _relaunch_exe: &Path,
+) -> anyhow::Result<()> {
+    let status = std::process::Command::new("/usr/bin/open")
+        .arg(installer_path)
+        .status()
+        .context("无法打开更新安装包（DMG）")?;
+    anyhow::ensure!(status.success(), "打开更新安装包（DMG）失败：{status}");
     Ok(())
 }
 
@@ -519,21 +580,39 @@ e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  MoMount_0.2.0_
         assert_eq!(find_sha256_for_asset(sample, "missing.exe"), None);
     }
 
+    fn asset(name: &str) -> GitHubAsset {
+        GitHubAsset {
+            name: name.to_string(),
+            size: 0,
+            browser_download_url: String::new(),
+        }
+    }
+
     #[test]
-    fn select_installer_asset_prefers_x64_setup_exe() {
-        let assets = vec![
-            GitHubAsset {
-                name: "SHA256SUMS.txt".to_string(),
-                size: 128,
-                browser_download_url: "https://example.com/sums".to_string(),
-            },
-            GitHubAsset {
-                name: "MoMount_0.2.0_x64-setup.exe".to_string(),
-                size: 45_000_000,
-                browser_download_url: "https://example.com/setup.exe".to_string(),
-            },
-        ];
-        let picked = select_installer_asset(&assets).expect("should find exe");
-        assert_eq!(picked.name, "MoMount_0.2.0_x64-setup.exe");
+    fn windows_prefers_x64_setup_then_setup_then_any_exe() {
+        let assets = ["arm64.dmg", "app.exe", "setup.exe", "x64-setup.EXE"].map(asset);
+        assert!(select_windows_installer_asset(&assets[..1]).is_none());
+        assert_eq!(select_windows_installer_asset(&assets[..2]).unwrap().name, "app.exe");
+        assert_eq!(select_windows_installer_asset(&assets[..3]).unwrap().name, "setup.exe");
+        assert_eq!(select_windows_installer_asset(&assets).unwrap().name, "x64-setup.EXE");
+    }
+
+    #[test]
+    fn macos_prefers_arm_then_universal_then_any_dmg() {
+        for arm in ["app_aarch64.dmg", "app_ARM64.DMG"] {
+            let assets = ["x64-setup.exe", "app.dmg.sig", "app_x64.dmg", "universal.dmg", arm].map(asset);
+            assert!(select_macos_installer_asset(&assets[..2]).is_none());
+            assert_eq!(select_macos_installer_asset(&assets[..3]).unwrap().name, "app_x64.dmg");
+            assert_eq!(select_macos_installer_asset(&assets[..4]).unwrap().name, "universal.dmg");
+            assert_eq!(select_macos_installer_asset(&assets).unwrap().name, arm);
+        }
+    }
+
+    #[test]
+    fn dmg_rejects_small_downloads_and_html() {
+        assert!(!valid_dmg_download(MIN_INSTALLER_BYTES - 1, b"data"));
+        assert!(!valid_dmg_download(MIN_INSTALLER_BYTES, b"  <HTML>"));
+        assert!(!valid_dmg_download(MIN_INSTALLER_BYTES, b"\n<!DOCTYPE html>"));
+        assert!(valid_dmg_download(MIN_INSTALLER_BYTES, b"data"));
     }
 }

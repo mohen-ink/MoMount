@@ -7,7 +7,7 @@ $ErrorActionPreference = "Stop"
 $RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
 $BinariesDir = Join-Path $RepoRoot "src-tauri\binaries"
 $TargetExe = Join-Path $BinariesDir "rclone-x86_64-pc-windows-msvc.exe"
-$DownloadUrl = "https://downloads.rclone.org/rclone-current-windows-amd64.zip"
+$DownloadUrl = "https://downloads.rclone.org/v1.76.1/rclone-v1.76.1-windows-amd64.zip"
 
 if ((Test-Path -LiteralPath $TargetExe) -and -not $Force) {
     $item = Get-Item -LiteralPath $TargetExe
@@ -22,7 +22,7 @@ if (-not (Test-Path -LiteralPath $BinariesDir)) {
 }
 
 $TempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("momount-rclone-" + [System.Guid]::NewGuid().ToString("N"))
-$ZipPath = Join-Path $TempDir "rclone-current-windows-amd64.zip"
+$ZipPath = Join-Path $TempDir "rclone-v1.76.1-windows-amd64.zip"
 $ExtractDir = Join-Path $TempDir "extracted"
 
 try {
@@ -37,6 +37,11 @@ try {
     Invoke-WebRequest -Uri $DownloadUrl -OutFile $ZipPath -UseBasicParsing
 
     $ProgressPreference = $prevProgress
+
+    $hash = (Get-FileHash -LiteralPath $ZipPath -Algorithm SHA256).Hash
+    if ($hash -ne "dd427474e0cdb8bf1461c742340c893f153ec7bede92e5c1c80659248ec1dfa8") {
+        throw "rclone archive SHA-256 mismatch: $hash"
+    }
 
     Write-Host "Extracting archive ..."
     Expand-Archive -LiteralPath $ZipPath -DestinationPath $ExtractDir -Force
