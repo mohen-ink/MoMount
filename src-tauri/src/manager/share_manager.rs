@@ -17,7 +17,7 @@ use crate::models::{
 };
 use crate::network::control_api::LocalShareLookup;
 use crate::network::discovery::DiscoveryBeaconSource;
-use crate::win_platform;
+use crate::platform;
 
 const SFTP_PORT_MIN: u16 = 45830;
 const SFTP_PORT_MAX: u16 = 45899;
@@ -84,7 +84,7 @@ impl ShareManager {
         let raw_path = input.path.trim().trim_matches('"').trim().to_string();
         anyhow::ensure!(!raw_path.is_empty(), "请选择要共享的文件夹或磁盘");
 
-        let check_path = win_platform::normalize_share_path(&raw_path);
+        let check_path = platform::normalize_share_path(&raw_path);
         anyhow::ensure!(
             Path::new(&check_path).exists(),
             "共享路径不存在: {raw_path}"
@@ -93,7 +93,7 @@ impl ShareManager {
         anyhow::ensure!(!input.password.is_empty(), "请设置访问密码");
 
         let password_dpapi = crypto::dpapi_encrypt(&input.password)
-            .context("使用 Windows DPAPI 加密共享密码失败")?;
+            .context("加密共享密码失败")?;
 
         let share_cfg = LocalShareConfig {
             share_id: Uuid::new_v4().to_string(),
@@ -149,7 +149,7 @@ impl ShareManager {
             if let Some(ref new_pass) = input.password {
                 if !new_pass.is_empty() {
                     item.password_dpapi = crypto::dpapi_encrypt(new_pass)
-                        .context("使用 Windows DPAPI 加密新密码失败")?;
+                        .context("加密新密码失败")?;
                 }
             }
 
@@ -421,7 +421,7 @@ impl ShareManager {
             anyhow::bail!(msg);
         };
 
-        let check_path = win_platform::normalize_share_path(&share.path);
+        let check_path = platform::normalize_share_path(&share.path);
         if !Path::new(&check_path).exists() {
             let msg = format!("路径不存在: {}", share.path);
             let mut errs = self

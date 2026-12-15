@@ -7,7 +7,7 @@ pub mod models;
 pub mod network;
 pub mod tray;
 pub mod updater;
-pub mod win_platform;
+pub mod platform;
 
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -69,15 +69,15 @@ impl AppState {
 
     /// Builds `SystemStatus` synchronously (run via `spawn_blocking` from async contexts).
     pub fn build_system_status_blocking(&self) -> SystemStatus {
-        let (winfsp_installed, winfsp_version) = win_platform::detect_winfsp();
+        let (winfsp_installed, winfsp_version) = platform::detect_winfsp();
         let rclone_available = self.rclone_engine.is_some();
         let rclone_version = self
             .rclone_version
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        let vfs_cache_bytes = win_platform::compute_dir_size(&config::vfs_cache_root());
-        let local_ips = win_platform::get_local_ipv4s();
+        let vfs_cache_bytes = platform::compute_dir_size(&config::vfs_cache_root());
+        let local_ips = platform::get_local_ipv4s();
         let control_port = self
             .config_store
             .lock()
@@ -86,6 +86,12 @@ impl AppState {
             .control_port;
 
         SystemStatus {
+            platform: std::env::consts::OS.into(),
+            mount_backend: if cfg!(target_os = "macos") { "nfsmount" } else { "winfsp" }.into(),
+            #[cfg(target_os = "macos")]
+            default_mounts_root: Some(platform::default_mounts_root().to_string_lossy().into_owned()),
+            #[cfg(target_os = "windows")]
+            default_mounts_root: None,
             app_version: env!("CARGO_PKG_VERSION").to_string(),
             winfsp_installed,
             winfsp_version,
@@ -123,11 +129,21 @@ impl AppState {
 
 /// Shows, unminimizes, and focuses the main application window.
 pub fn show_main_window(app: &AppHandle) {
+    #[cfg(target_os = "macos")]
+    let _ = app.set_activation_policy(tauri::ActivationPolicy::Regular);
+
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
     }
+}
+
+/// Hides the main window into the system tray (and removes the Dock icon on macOS).
+fn hide_main_window_to_tray(app: &AppHandle, window: &tauri::WebviewWindow) {
+    let _ = window.hide();
+    #[cfg(target_os = "macos")]
+    let _ = app.set_activation_policy(tauri::ActivationPolicy::Accessory);
 }
 
 /// Stops all active mounts and local SFTP shares before exiting the Tauri application.
@@ -179,14 +195,19 @@ pub fn run() {
             let app_handle = app.handle().clone();
 
             if let Some(win) = app.get_webview_window("main") {
+                #[cfg(target_os = "windows")]
                 if let Ok(hwnd) = win.hwnd() {
-                    win_platform::apply_rounded_window_corners(hwnd.0);
+                    platform::apply_rounded_window_corners(hwnd.0);
                 }
                 if start_minimized {
-                    let _ = win.hide();
+                    hide_main_window_to_tray(&app_handle, &win);
                 }
             }
 
+            #[cfg(target_os = "macos")]
+            if let Err(err) = platform::cleanup_stale_mounts(&platform::active_mounts_file()) {
+                tracing::warn!("stale mount cleanup failed: {err}");
+            }
             let mut persisted = config::load_config()?;
             if let Ok(enabled) = app.autolaunch().is_enabled() {
                 if persisted.settings.autostart != enabled {
@@ -253,8 +274,18 @@ pub fn run() {
 
                 let lookup: Arc<dyn LocalShareLookup> =
                     Arc::clone(&share_manager) as Arc<dyn LocalShareLookup>;
+                let discovery_for_http = Arc::clone(&discovery);
+                let on_peer_seen: control_api::PeerSeenCallback = Arc::new(move |ip| {
+                    discovery_for_http.note_incoming_peer(ip);
+                });
                 let bind_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, control_port));
-                match control_api::start_control_server(bind_addr, lookup).await {
+                match control_api::start_control_server_with_peer_hook(
+                    bind_addr,
+                    lookup,
+                    Some(on_peer_seen),
+                )
+                .await
+                {
                     Ok((addr, _handle)) => {
                         tracing::info!("control API server listening on {addr}");
                     }
@@ -306,7 +337,9 @@ pub fn run() {
                 let state_for_boot = Arc::clone(&app_state);
                 tauri::async_runtime::spawn(async move {
                     state_for_boot.ensure_rclone_version_probed().await;
-                    state_for_boot.share_manager.start_all_enabled().await;
+                    if !state_for_boot.is_quitting.load(Ordering::SeqCst) {
+                        state_for_boot.share_manager.start_all_enabled().await;
+                    }
                     state_for_boot.notify_state_changed();
                 });
             }
@@ -330,7 +363,13 @@ pub fn run() {
 
                 api.prevent_close();
                 if minimize_to_tray {
-                    let _ = window.hide();
+                    if let Some(win) = app.get_webview_window(window.label()) {
+                        hide_main_window_to_tray(app, &win);
+                    } else {
+                        let _ = window.hide();
+                        #[cfg(target_os = "macos")]
+                        let _ = app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+                    }
                 } else {
                     graceful_shutdown(app.clone());
                 }
@@ -362,6 +401,30 @@ pub fn run() {
             commands::open_external_url,
             commands::sync_window_theme,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running MoMount application");
+        .build(tauri::generate_context!())
+        .expect("error while building MoMount application")
+        .run(|app, event| {
+            match event {
+                tauri::RunEvent::ExitRequested { api, code, .. } => {
+                    let state = app.state::<Arc<AppState>>();
+                    if !state.is_quitting.load(Ordering::SeqCst) {
+                        api.prevent_exit();
+                        graceful_shutdown(app.clone());
+                    } else if code.is_none() {
+                        // A second Cmd+Q must not interrupt pending VFS writes.
+                        api.prevent_exit();
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                tauri::RunEvent::Reopen {
+                    has_visible_windows,
+                    ..
+                } => {
+                    if !has_visible_windows {
+                        show_main_window(app);
+                    }
+                }
+                _ => {}
+            }
+        });
 }

@@ -12,7 +12,7 @@ use crate::models::{
     MountStatusView, PeerView, SystemStatus, UpdateCheckResult, UpdateProgress,
     UpdateSettingsInput, UpdateShareInput,
 };
-use crate::{updater, win_platform, AppState};
+use crate::{platform, updater, AppState};
 
 #[tauri::command]
 pub async fn get_app_state(state: State<'_, Arc<AppState>>) -> Result<AppStateSnapshot, String> {
@@ -36,7 +36,7 @@ pub async fn get_system_status(state: State<'_, Arc<AppState>>) -> Result<System
 pub async fn install_winfsp(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<(), String> {
     let _guard = state.winfsp_install_lock.lock().await;
     let emit_app = app.clone();
-    win_platform::download_and_install_winfsp(move |progress| {
+    platform::download_and_install_winfsp(move |progress| {
         let _ = emit_app.emit("momount://winfsp-install-progress", &progress);
     })
     .await
@@ -48,7 +48,7 @@ pub async fn install_winfsp(app: AppHandle, state: State<'_, Arc<AppState>>) -> 
 
 #[tauri::command]
 pub async fn list_local_drives() -> Result<Vec<LocalDriveInfo>, String> {
-    tokio::task::spawn_blocking(win_platform::list_local_drives)
+    tokio::task::spawn_blocking(platform::list_local_drives)
         .await
         .map_err(|e| format!("failed to list local drives: {e}"))
 }
@@ -64,7 +64,7 @@ pub async fn list_free_drive_letters(
         .map(|s| s.to_ascii_uppercase())
         .collect();
 
-    let letters = tokio::task::spawn_blocking(win_platform::list_free_drive_letters)
+    let letters = tokio::task::spawn_blocking(platform::list_free_drive_letters)
         .await
         .map_err(|e| format!("failed to list free drive letters: {e}"))?;
 
@@ -204,7 +204,7 @@ pub async fn remove_saved_mount(
 
 #[tauri::command]
 pub async fn open_drive_in_explorer(drive_letter: String) -> Result<(), String> {
-    win_platform::open_in_explorer(&drive_letter).map_err(|e| e.to_string())
+    platform::open_in_explorer(&drive_letter).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -276,7 +276,7 @@ pub async fn update_settings(
 #[tauri::command]
 pub async fn clear_vfs_cache(state: State<'_, Arc<AppState>>) -> Result<u64, String> {
     let freed = tokio::task::spawn_blocking(|| {
-        win_platform::clear_dir_contents(&config::vfs_cache_root())
+        platform::clear_dir_contents(&config::vfs_cache_root())
     })
     .await
     .map_err(|e| format!("failed to clear VFS cache: {e}"))?;
@@ -294,7 +294,7 @@ pub async fn open_firewall_helper(state: State<'_, Arc<AppState>>) -> Result<(),
         .or_else(RcloneEngine::resolve_rclone_path)
         .ok_or_else(|| "未找到 rclone.exe，无法配置防火墙规则".to_string())?;
 
-    tokio::task::spawn_blocking(move || win_platform::add_firewall_rules(&rclone_path))
+    tokio::task::spawn_blocking(move || platform::add_firewall_rules(&rclone_path))
         .await
         .map_err(|e| format!("failed to run firewall helper: {e}"))?
         .map_err(|e| e.to_string())
@@ -346,9 +346,7 @@ pub async fn download_and_install_update(
     state.mount_manager.stop_all_mounts().await;
     state.share_manager.stop_all().await;
 
-    if let Err(err) =
-        updater::spawn_silent_installer_and_relaunch(&installer_path, current_pid, &current_exe)
-    {
+    if let Err(err) = updater::launch_installer(&installer_path, current_pid, &current_exe) {
         state.is_quitting.store(false, Ordering::SeqCst);
         let _ = tokio::fs::remove_file(&installer_path).await;
         return Err(err.to_string());
@@ -369,14 +367,17 @@ pub async fn download_and_install_update(
 
 #[tauri::command]
 pub async fn open_external_url(url: String) -> Result<(), String> {
-    win_platform::open_external_url(&url).map_err(|e| e.to_string())
+    platform::open_external_url(&url).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub async fn sync_window_theme(window: tauri::WebviewWindow, dark: bool) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let _ = (window, dark);
+    #[cfg(target_os = "windows")]
     if let Ok(hwnd) = window.hwnd() {
-        win_platform::apply_immersive_dark_mode(hwnd.0, dark);
-        win_platform::apply_rounded_window_corners(hwnd.0);
+        platform::apply_immersive_dark_mode(hwnd.0, dark);
+        platform::apply_rounded_window_corners(hwnd.0);
     }
     Ok(())
 }

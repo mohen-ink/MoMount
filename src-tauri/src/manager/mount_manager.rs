@@ -15,7 +15,7 @@ use crate::models::{
 };
 use crate::network::control_api;
 use crate::network::discovery::{DiscoveryService, PeerDiscoveredEvent};
-use crate::win_platform;
+use crate::platform;
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(1500);
 const RECONNECT_POLL_INTERVAL: Duration = Duration::from_secs(3);
@@ -43,6 +43,7 @@ impl MountRuntime {
             share_name: self.config.share_name.clone(),
             ip: self.config.last_ip.clone(),
             control_port: self.config.control_port,
+            mount_path: self.config.mount_path.clone(),
             drive_letter: self.config.drive_letter.clone(),
             state: self.state,
             auto_mount: self.config.auto_mount,
@@ -77,7 +78,7 @@ pub struct MountManager {
     config_store: Arc<Mutex<PersistedConfig>>,
     #[cfg(test)]
     test_config_path: Option<std::path::PathBuf>,
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "windows"))]
     assume_winfsp_for_test: bool,
     engine: Option<Arc<dyn MountEngine>>,
     discovery: Arc<DiscoveryService>,
@@ -85,6 +86,13 @@ pub struct MountManager {
     op_lock: AsyncMutex<()>,
     reconnect_notify: Arc<Notify>,
     on_changed: StateChangedCallback,
+}
+
+#[cfg(target_os = "macos")]
+fn default_mount_path(name: &str, id: &str) -> std::path::PathBuf {
+    let name = crate::engine::rclone::sanitize_volname(name);
+    let short: String = id.chars().filter(char::is_ascii_alphanumeric).take(8).collect();
+    platform::default_mounts_root().join(format!("{name}-{short}"))
 }
 
 impl MountManager {
@@ -110,7 +118,7 @@ impl MountManager {
     fn new_inner(
         config_store: Arc<Mutex<PersistedConfig>>,
         #[cfg(test)] test_config_path: Option<std::path::PathBuf>,
-        #[cfg(test)] assume_winfsp_for_test: bool,
+        #[cfg(test)] _assume_winfsp_for_test: bool,
         engine: Option<Arc<dyn MountEngine>>,
         discovery: Arc<DiscoveryService>,
         on_changed: StateChangedCallback,
@@ -151,8 +159,8 @@ impl MountManager {
             config_store,
             #[cfg(test)]
             test_config_path,
-            #[cfg(test)]
-            assume_winfsp_for_test,
+            #[cfg(all(test, target_os = "windows"))]
+            assume_winfsp_for_test: _assume_winfsp_for_test,
             engine,
             discovery,
             mounts: Arc::new(RwLock::new(initial_mounts)),
@@ -169,18 +177,22 @@ impl MountManager {
         manager
     }
 
-    /// Returns snapshots of all active and saved mounts sorted by drive letter.
+    /// Returns active and saved mounts sorted by local target.
     pub fn list_views(&self) -> Vec<MountStatusView> {
         let map = self
             .mounts
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut list: Vec<MountStatusView> = map.values().map(MountRuntime::to_view).collect();
-        list.sort_by(|a, b| a.drive_letter.cmp(&b.drive_letter).then_with(|| a.share_name.cmp(&b.share_name)));
+        list.sort_by(|a, b| {
+            a.effective_mount_target()
+                .cmp(b.effective_mount_target())
+                .then_with(|| a.share_name.cmp(&b.share_name))
+        });
         list
     }
 
-    /// Returns drive letters currently held or claimed by active/connecting mounts.
+    /// Local targets reserved by active or connecting mounts.
     pub fn claimed_drive_letters(&self) -> Vec<String> {
         let map = self
             .mounts
@@ -193,17 +205,13 @@ impl MountManager {
                     MountState::Mounted | MountState::Connecting | MountState::UnmountingOffline
                 )
             })
-            .map(|m| m.config.drive_letter.clone())
+            .map(|m| m.config.effective_mount_target().to_owned())
             .collect()
     }
 
-    /// Verifies WinFsp, drive availability, and share password via HMAC, then mounts the share.
+    /// Checks the local target and verifies the share password before mounting.
     pub async fn mount_share(self: &Arc<Self>, input: MountShareInput) -> anyhow::Result<MountStatusView> {
         let _guard = self.op_lock.lock().await;
-
-        if !self.is_winfsp_installed() {
-            anyhow::bail!("WINFSP_NOT_INSTALLED");
-        }
 
         let engine = self
             .engine
@@ -211,34 +219,13 @@ impl MountManager {
             .context("未找到 rclone 组件，请检查安装目录")?
             .clone();
 
-        let drive_ch = win_platform::parse_drive_letter(&input.drive_letter)
-            .with_context(|| format!("无效盘符: {}", input.drive_letter))?;
-        let drive_letter = drive_ch.to_string();
-
-        let (existing_id, same_mount_owns_letter) = {
-            let map = self
-                .mounts
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let found = map.values().find(|m| {
-                m.config.device_id == input.device_id && m.config.share_id == input.share_id
-            });
-            match found {
-                Some(m) => {
-                    let owns = m.config.drive_letter.eq_ignore_ascii_case(&drive_letter)
-                        && m.handle.is_some();
-                    (Some(m.config.mount_id.clone()), owns)
-                }
-                None => (None, false),
-            }
-        };
-        let mount_id = existing_id.unwrap_or_else(|| Uuid::new_v4().to_string());
-
-        if self.is_letter_occupied_by_other(&drive_letter, Some(&mount_id))
-            || (!same_mount_owns_letter && win_platform::is_drive_letter_in_use(&drive_letter))
-        {
-            anyhow::bail!("DRIVE_IN_USE");
-        }
+        let mount_id = self.mounts.read().unwrap().values()
+            .find(|m| m.config.device_id == input.device_id && m.config.share_id == input.share_id)
+            .map(|m| m.config.mount_id.clone())
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        let (drive_letter, mount_path) = self.validate_target(
+            &mount_id, &input.share_name, &input.drive_letter, input.mount_path.as_deref(),
+        )?;
 
         let peer_info = control_api::fetch_peer_info(&input.ip, input.control_port)
             .await
@@ -269,16 +256,12 @@ impl MountManager {
         }
 
         // Stop any previous mount handle for this exact mount_id only after auth succeeds.
-        self.stop_existing_runtime(&mount_id).await;
-
-        if win_platform::is_drive_letter_in_use(&drive_letter) {
-            anyhow::bail!("DRIVE_IN_USE");
-        }
+        self.stop_existing_runtime(&mount_id).await?;
 
         let password_dpapi = if input.remember_password {
             Some(
                 crypto::dpapi_encrypt(&input.password)
-                    .context("使用 Windows DPAPI 保存密码失败")?,
+                    .context("保存密码失败")?,
             )
         } else {
             None
@@ -293,6 +276,7 @@ impl MountManager {
             last_ip: input.ip.clone(),
             control_port: input.control_port,
             drive_letter: drive_letter.clone(),
+            mount_path: mount_path.clone(),
             password_dpapi,
             auto_mount: input.auto_mount,
             is_manual: input.is_manual,
@@ -328,7 +312,8 @@ impl MountManager {
             ip: input.ip.clone(),
             sftp_port: remote_share.sftp_port,
             password: input.password.clone(),
-            drive_letter: drive_letter.clone(),
+            drive_letter,
+            mount_path,
             volname: remote_share.name,
             read_only: remote_share.read_only,
         };
@@ -356,7 +341,7 @@ impl MountManager {
             }
         };
 
-        self.upsert_saved_config(saved_cfg.clone())?;
+        let saved = self.upsert_saved_config(saved_cfg.clone());
 
         let (view, gen) = {
             let mut map = self
@@ -375,15 +360,16 @@ impl MountManager {
 
         self.spawn_watchdog(mount_id, gen, saved_cfg.last_ip, saved_cfg.control_port, saved_cfg.device_id);
         (self.on_changed)();
+        saved?;
         Ok(view)
     }
 
     /// Cleanly unmounts an active virtual drive and transitions it to `Disconnected`.
     pub async fn unmount_share(&self, mount_id: &str) -> anyhow::Result<()> {
         let _guard = self.op_lock.lock().await;
-        self.stop_existing_runtime(mount_id).await;
+        let result = self.stop_existing_runtime(mount_id).await;
         (self.on_changed)();
-        Ok(())
+        result
     }
 
     /// Unmounts every currently active virtual drive (e.g. from the system tray "全部卸载" action).
@@ -401,7 +387,9 @@ impl MountManager {
         };
 
         for id in ids {
-            self.stop_existing_runtime(&id).await;
+            if let Err(err) = self.stop_existing_runtime(&id).await {
+                tracing::warn!("error stopping mount {id}: {err}");
+            }
         }
         (self.on_changed)();
     }
@@ -414,17 +402,13 @@ impl MountManager {
     ) -> anyhow::Result<MountStatusView> {
         let _guard = self.op_lock.lock().await;
 
-        if !self.is_winfsp_installed() {
-            anyhow::bail!("WINFSP_NOT_INSTALLED");
-        }
-
         let engine = self
             .engine
             .as_ref()
             .context("未找到 rclone 组件，请检查安装目录")?
             .clone();
 
-        let (mut cfg, existing_pass, same_mount_owns_letter) = {
+        let (mut cfg, existing_pass, has_handle) = {
             let map = self
                 .mounts
                 .read()
@@ -449,11 +433,9 @@ impl MountManager {
         // Check discovery table first for latest IP if peer moved via DHCP.
         let (target_ip, target_port) = self.resolve_latest_peer_endpoint(&cfg);
 
-        if self.is_letter_occupied_by_other(&cfg.drive_letter, Some(mount_id))
-            || (!same_mount_owns_letter && win_platform::is_drive_letter_in_use(&cfg.drive_letter))
-        {
-            anyhow::bail!("DRIVE_IN_USE");
-        }
+        (cfg.drive_letter, cfg.mount_path) = self.validate_target(
+            mount_id, &cfg.share_name, &cfg.drive_letter, cfg.mount_path.as_deref(),
+        )?;
 
         let peer_info = control_api::fetch_peer_info(&target_ip, target_port)
             .await
@@ -494,12 +476,8 @@ impl MountManager {
         }
 
         // Only tear down any prior handle after connectivity and password checks pass.
-        if same_mount_owns_letter {
-            self.stop_existing_runtime(mount_id).await;
-        }
-
-        if win_platform::is_drive_letter_in_use(&cfg.drive_letter) {
-            anyhow::bail!("DRIVE_IN_USE");
+        if has_handle {
+            self.stop_existing_runtime(mount_id).await?;
         }
 
         if let Some(ref new_pass) = supplied_new_password {
@@ -534,6 +512,7 @@ impl MountManager {
             sftp_port: remote_share.sftp_port,
             password,
             drive_letter: cfg.drive_letter.clone(),
+            mount_path: cfg.mount_path.clone(),
             volname: remote_share.name,
             read_only: remote_share.read_only,
         };
@@ -556,7 +535,7 @@ impl MountManager {
             }
         };
 
-        self.upsert_saved_config(cfg.clone())?;
+        let saved = self.upsert_saved_config(cfg.clone());
 
         let (view, gen) = {
             let mut map = self
@@ -580,13 +559,14 @@ impl MountManager {
             cfg.device_id,
         );
         (self.on_changed)();
+        saved?;
         Ok(view)
     }
 
     /// Stops a mount if active and removes its saved entry from persisted configuration.
     pub async fn remove_saved_mount(&self, mount_id: &str) -> anyhow::Result<()> {
         let _guard = self.op_lock.lock().await;
-        self.stop_existing_runtime(mount_id).await;
+        self.stop_existing_runtime(mount_id).await?;
 
         {
             let mut map = self
@@ -624,12 +604,7 @@ impl MountManager {
                 if let Some(h) = entry.handle.take() {
                     list.push(h);
                 }
-                if entry.state == MountState::Mounted
-                    || entry.state == MountState::Connecting
-                    || entry.state == MountState::UnmountingOffline
-                {
-                    entry.state = MountState::Disconnected;
-                }
+                entry.state = MountState::Disconnected;
             }
             list
         };
@@ -639,14 +614,16 @@ impl MountManager {
             for handle in handles {
                 let eng = Arc::clone(engine);
                 join_set.spawn(async move {
-                    let _ = eng.stop_mount(&handle).await;
+                    if let Err(err) = eng.stop_mount(&handle).await {
+                        tracing::warn!("error stopping mount {}: {err}", handle.mount_id);
+                    }
                 });
             }
             while join_set.join_next().await.is_some() {}
         }
     }
 
-    async fn stop_existing_runtime(&self, mount_id: &str) {
+    async fn stop_existing_runtime(&self, mount_id: &str) -> anyhow::Result<()> {
         let taken_handle = {
             let mut map = self
                 .mounts
@@ -664,25 +641,69 @@ impl MountManager {
         };
 
         if let (Some(handle), Some(ref engine)) = (taken_handle, &self.engine) {
-            if let Err(err) = engine.stop_mount(&handle).await {
-                tracing::warn!("error stopping mount {mount_id}: {err}");
-            }
+            engine.stop_mount(&handle).await?;
         }
+        Ok(())
     }
 
-    fn is_letter_occupied_by_other(&self, letter: &str, exclude_mount_id: Option<&str>) -> bool {
-        let map = self
-            .mounts
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        map.values().any(|m| {
-            exclude_mount_id != Some(m.config.mount_id.as_str())
-                && m.config.drive_letter.eq_ignore_ascii_case(letter)
-                && matches!(
-                    m.state,
-                    MountState::Mounted | MountState::Connecting | MountState::UnmountingOffline
-                )
-        })
+    fn validate_target(
+        &self,
+        id: &str,
+        _name: &str,
+        _letter: &str,
+        _path: Option<&str>,
+    ) -> anyhow::Result<(String, Option<String>)> {
+        #[cfg(target_os = "windows")]
+        let (letter, path, busy_error) = {
+            anyhow::ensure!(self.is_winfsp_installed(), "WINFSP_NOT_INSTALLED");
+            let ch = platform::parse_drive_letter(_letter)
+                .with_context(|| format!("无效盘符: {_letter}"))?;
+            (ch.to_string(), None::<String>, "DRIVE_IN_USE")
+        };
+        #[cfg(target_os = "macos")]
+        let (letter, path, busy_error) = {
+            let dir = match _path.filter(|s| !s.trim().is_empty()) {
+                Some(raw) => std::path::PathBuf::from(raw),
+                None => default_mount_path(_name, id),
+            };
+            let dir = platform::normalize_mount_path(&dir)?;
+            (
+                String::new(),
+                Some(dir.to_string_lossy().into_owned()),
+                "MOUNT_PATH_IN_USE",
+            )
+        };
+        let target = path.as_deref().unwrap_or(&letter);
+        let owns_target = {
+            let map = self.mounts.read().unwrap();
+            let mut owns = false;
+            for m in map.values() {
+                if m.config
+                    .effective_mount_target()
+                    .eq_ignore_ascii_case(target)
+                {
+                    if m.config.mount_id == id {
+                        owns = m.handle.is_some();
+                    } else if matches!(
+                        m.state,
+                        MountState::Mounted
+                            | MountState::Connecting
+                            | MountState::UnmountingOffline
+                    ) {
+                        anyhow::bail!(busy_error);
+                    }
+                }
+            }
+            owns
+        };
+        if !owns_target {
+            #[cfg(target_os = "windows")]
+            let busy = platform::is_drive_letter_in_use(target);
+            #[cfg(target_os = "macos")]
+            let busy = platform::is_mountpoint_active(std::path::Path::new(target));
+            anyhow::ensure!(!busy, busy_error);
+        }
+        Ok((letter, path))
     }
 
     fn resolve_latest_peer_endpoint(&self, cfg: &SavedMountConfig) -> (String, u16) {
@@ -696,12 +717,13 @@ impl MountManager {
         (cfg.last_ip.clone(), cfg.control_port)
     }
 
+    #[cfg(target_os = "windows")]
     fn is_winfsp_installed(&self) -> bool {
         #[cfg(test)]
         if self.assume_winfsp_for_test {
             return true;
         }
-        win_platform::detect_winfsp().0
+        platform::detect_winfsp().0
     }
 
     fn save_persisted_config(&self, cfg: &PersistedConfig) -> anyhow::Result<()> {
@@ -832,9 +854,9 @@ impl MountManager {
                 continue;
             }
 
+            let _guard = self.op_lock.lock().await;
             tracing::warn!(
-                "mount {mount_id} ({}:) hit 2 consecutive heartbeat failures; unmounting offline drive",
-                handle.drive_letter
+                "mount {mount_id} hit 2 consecutive heartbeat failures; unmounting"
             );
 
             {
@@ -999,14 +1021,11 @@ impl MountManager {
             mount_id: mount_id.clone(),
         };
 
-        if !self.is_winfsp_installed() {
-            return;
-        }
         let Some(ref engine) = self.engine else {
             return;
         };
 
-        let (cfg, password) = {
+        let (mut cfg, password) = {
             let mut map = self
                 .mounts
                 .write()
@@ -1088,37 +1107,33 @@ impl MountManager {
             return;
         }
 
+        let _guard = self.op_lock.lock().await;
+        let target = self.validate_target(
+            &mount_id, &cfg.share_name, &cfg.drive_letter, cfg.mount_path.as_deref(),
+        );
         {
-            let mut map = self
-                .mounts
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let is_busy_other = map.values().any(|m| {
-                m.config.mount_id != mount_id
-                    && m.config.drive_letter.eq_ignore_ascii_case(&cfg.drive_letter)
-                    && matches!(
-                        m.state,
-                        MountState::Mounted | MountState::Connecting | MountState::UnmountingOffline
-                    )
-            });
-            if is_busy_other || win_platform::is_drive_letter_in_use(&cfg.drive_letter) {
-                if let Some(entry) = map.get_mut(&mount_id) {
-                    if entry.generation == expected_gen
-                        && entry.state == MountState::Reconnecting
-                        && entry.error.as_deref() != Some("DRIVE_IN_USE")
-                    {
-                        entry.error = Some("DRIVE_IN_USE".to_string());
-                        drop(map);
-                        (self.on_changed)();
-                    }
-                }
-                return;
-            }
+            let mut map = self.mounts.write().unwrap();
             let Some(entry) = map.get_mut(&mount_id) else {
                 return;
             };
             if entry.generation != expected_gen || entry.state != MountState::Reconnecting {
                 return;
+            }
+            match target {
+                Ok((letter, path)) => {
+                    cfg.drive_letter = letter;
+                    cfg.mount_path = path;
+                    entry.config.mount_path = cfg.mount_path.clone();
+                }
+                Err(err) => {
+                    let message = err.to_string();
+                    if entry.error.as_ref() != Some(&message) {
+                        entry.error = Some(message);
+                        drop(map);
+                        (self.on_changed)();
+                    }
+                    return;
+                }
             }
             entry.state = MountState::Connecting;
             entry.error = None;
@@ -1131,6 +1146,7 @@ impl MountManager {
             sftp_port,
             password,
             drive_letter: cfg.drive_letter.clone(),
+            mount_path: cfg.mount_path.clone(),
             volname: latest_share_name.clone(),
             read_only,
         };
@@ -1206,7 +1222,6 @@ impl MountManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex as StdMutex;
 
@@ -1269,6 +1284,7 @@ mod tests {
             Box::pin(async move {
                 Ok(MountHandle {
                     mount_id: params.mount_id,
+                    mount_path: params.mount_path,
                     drive_letter: params.drive_letter,
                     pid: 99999,
                     rc_port: 0,
@@ -1288,6 +1304,65 @@ mod tests {
         }
     }
 
+    fn test_drive_letter() -> String {
+        #[cfg(target_os = "windows")]
+        return platform::list_free_drive_letters()
+            .into_iter()
+            .next()
+            .expect("free drive letter");
+        #[cfg(target_os = "macos")]
+        return "Z".to_string();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn generated_paths_are_managed_and_distinct() {
+        let a = default_mount_path("共享:/Movies", "12345678-1234");
+        assert_eq!(
+            a,
+            platform::default_mounts_root().join("共享__Movies-12345678")
+        );
+        assert_ne!(a, default_mount_path("共享:/Movies", "abcdef12-1234"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn mount_target_rejects_normalized_conflicts() {
+        let mut cfg = config::default_config();
+        let legacy: SavedMountConfig = serde_json::from_value(serde_json::json!({
+            "mountId": "original", "deviceId": "peer", "deviceName": "NAS",
+            "shareId": "share", "shareName": "Docs", "lastIp": "127.0.0.1",
+            "controlPort": 45821, "driveLetter": "Z", "autoMount": false,
+            "isManual": false, "readOnly": false
+        }))
+        .unwrap();
+        assert_eq!(legacy.mount_path, None);
+        cfg.mounts.push(legacy);
+        let store = Arc::new(Mutex::new(cfg));
+        let changed: StateChangedCallback = Arc::new(|| {});
+        let discovery = DiscoveryService::new_idle_for_test(
+            Arc::new(DummyBeaconSource("test".into())),
+            store.clone(),
+            changed.clone(),
+        );
+        let mgr = MountManager::new(store, None, discovery, changed);
+        let (_, path) = mgr.validate_target("original", "Docs", "", None).unwrap();
+        let path = path.unwrap();
+        {
+            let mut mounts = mgr.mounts.write().unwrap();
+            let runtime = mounts.get_mut("original").unwrap();
+            runtime.config.mount_path = Some(path.clone());
+            runtime.state = MountState::Connecting;
+        }
+        assert_eq!(mgr.claimed_drive_letters(), vec![path.clone()]);
+        let alias = format!("{path}/./");
+        let err = mgr
+            .validate_target("other", "Docs", "", Some(&alias))
+            .unwrap_err();
+        assert_eq!(err.to_string(), "MOUNT_PATH_IN_USE");
+        assert!(mgr.validate_target("other", "Docs", "", None).is_ok());
+    }
+
     #[tokio::test]
     async fn auto_reconnect_persists_new_peer_ip_after_discovery_event() {
         let temp_dir = std::env::temp_dir().join(format!("momount_mgr_test_{}", Uuid::new_v4()));
@@ -1300,13 +1375,9 @@ mod tests {
             share_id: "share-1".to_string(),
             password: "secret".to_string(),
         });
-        let bind_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
-        let (addr, server_handle) = control_api::start_control_server(bind_addr, peer_lookup)
-            .await
-            .expect("start mock peer server");
+        let (port, server_handle) = control_api::test_server(peer_lookup).await;
 
-        let free_letters = win_platform::list_free_drive_letters();
-        let letter = free_letters.first().expect("at least one free letter").clone();
+        let letter = test_drive_letter();
         let enc_pass = crypto::dpapi_encrypt("secret").expect("dpapi encrypt");
 
         let mut initial_cfg = config::default_config();
@@ -1317,8 +1388,9 @@ mod tests {
             share_id: "share-1".to_string(),
             share_name: "Movies".to_string(),
             last_ip: "192.0.2.99".to_string(), // stale IP before DHCP change
-            control_port: addr.port(),
+            control_port: port,
             drive_letter: letter,
+            mount_path: None,
             password_dpapi: Some(enc_pass),
             auto_mount: true,
             is_manual: false,
@@ -1351,7 +1423,7 @@ mod tests {
         mgr.handle_peer_discovered(PeerDiscoveredEvent {
             device_id: "remote-dev-1".to_string(),
             ip: "127.0.0.1".to_string(),
-            control_port: addr.port(),
+            control_port: port,
             shares: vec![RemoteShareView {
                 share_id: "share-1".to_string(),
                 name: "Movies".to_string(),
@@ -1381,8 +1453,12 @@ mod tests {
         let reloaded = config::load_config_from(&cfg_path).expect("reload config");
         assert_eq!(reloaded.mounts.len(), 1);
         assert_eq!(reloaded.mounts[0].last_ip, "127.0.0.1");
+        #[cfg(target_os = "macos")]
+        assert_eq!(reloaded.mounts[0].mount_path, views[0].mount_path);
 
-        server_handle.abort();
+        if let Some(task) = server_handle {
+            task.abort();
+        }
         mgr.stop_all_mounts().await;
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
@@ -1393,14 +1469,10 @@ mod tests {
         std::fs::create_dir_all(&temp_dir).unwrap();
         let cfg_path = temp_dir.join("config.json");
 
-        // Allocate an unused closed loopback port so fetch_peer_info immediately refuses/fails.
-        let closed_port = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap().port()
-        };
+        // Port zero is never a listening peer.
+        let closed_port = 0;
 
-        let free_letters = win_platform::list_free_drive_letters();
-        let letter = free_letters.first().expect("at least one free letter").clone();
+        let letter = test_drive_letter();
         let enc_pass = crypto::dpapi_encrypt("old-pass").expect("dpapi encrypt");
 
         let mut initial_cfg = config::default_config();
@@ -1413,6 +1485,7 @@ mod tests {
             last_ip: "127.0.0.1".to_string(),
             control_port: closed_port,
             drive_letter: letter,
+            mount_path: None,
             password_dpapi: Some(enc_pass),
             auto_mount: false,
             is_manual: false,

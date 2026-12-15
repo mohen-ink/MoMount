@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
 use std::net::TcpListener;
+#[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -12,20 +13,39 @@ use serde_json::Value;
 use tokio::net::TcpStream;
 use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
+#[cfg(target_os = "windows")]
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
+#[cfg(target_os = "macos")]
+use crate::platform;
 use crate::config::vfs_cache_root;
 use crate::crypto::rclone_obscure;
 use crate::engine::{
     BoxFuture, MountEngine, MountHandle, MountStartParams, MountStats, ShareEngine, ShareHandle,
     ShareStartParams,
 };
-use crate::win_platform::{normalize_share_path, parse_drive_letter, JobObjectGuard};
+use crate::platform::{normalize_share_path, JobObjectGuard};
 
+#[cfg(target_os = "windows")]
 const RCLONE_BIN_PLAIN: &str = "rclone.exe";
+#[cfg(target_os = "windows")]
 const RCLONE_BIN_TRIPLE: &str = "rclone-x86_64-pc-windows-msvc.exe";
 
-/// Rclone sidecar engine managing `serve sftp` and `mount` child processes inside a Win32 Job Object.
+#[cfg(target_os = "macos")]
+const RCLONE_BIN_PLAIN: &str = "rclone";
+#[cfg(target_os = "macos")]
+const RCLONE_BIN_TRIPLE: &str = "rclone-aarch64-apple-darwin";
+
+fn rclone_command(path: &Path) -> Command {
+    let mut cmd = Command::new(path);
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    #[cfg(target_os = "macos")]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    cmd
+}
+
+/// Rclone sidecar engine managing share and mount child processes.
 pub struct RcloneEngine {
     rclone_path: PathBuf,
     host_key_path: PathBuf,
@@ -35,7 +55,7 @@ pub struct RcloneEngine {
 }
 
 impl RcloneEngine {
-    /// Creates a new `RcloneEngine` bound to a Win32 Job Object (`KILL_ON_JOB_CLOSE`).
+    /// Creates a new `RcloneEngine` with a child process guard.
     pub fn new(rclone_path: PathBuf, host_key_path: PathBuf) -> anyhow::Result<Self> {
         let job_guard = Arc::new(JobObjectGuard::new()?);
         let rc_client = reqwest::Client::builder()
@@ -99,9 +119,8 @@ impl RcloneEngine {
 
     /// Probes the version string reported by `rclone version`.
     pub async fn probe_version(&self) -> Option<String> {
-        let output = tokio::process::Command::new(&self.rclone_path)
+        let output = tokio::process::Command::from(rclone_command(&self.rclone_path))
             .arg("version")
-            .creation_flags(CREATE_NO_WINDOW)
             .output()
             .await
             .ok()?;
@@ -130,12 +149,12 @@ impl RcloneEngine {
         self.stop_share_inner(handle).await
     }
 
-    /// Starts an `rclone mount` virtual drive and waits up to 6s for RC readiness and the drive letter to appear.
+    /// Starts a mount and waits for RC and the local target.
     pub async fn start_mount(&self, params: MountStartParams) -> anyhow::Result<MountHandle> {
         self.start_mount_inner(params).await
     }
 
-    /// Gracefully asks `rclone mount` to quit via RC `/core/quit`, then kills the child if still alive.
+    /// Stops the mount using the platform shutdown sequence.
     pub async fn stop_mount(&self, handle: &MountHandle) -> anyhow::Result<()> {
         self.stop_mount_inner(handle).await
     }
@@ -168,7 +187,7 @@ impl RcloneEngine {
         std::fs::create_dir_all(&cache_dir)?;
 
         let port = pick_free_loopback_port()?;
-        let mut cmd = Command::new(&self.rclone_path);
+        let mut cmd = rclone_command(&self.rclone_path);
         cmd.args([
             "serve",
             "sftp",
@@ -184,8 +203,7 @@ impl RcloneEngine {
         .env("RCLONE_PASS", Uuid::new_v4().simple().to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW);
+        .stderr(Stdio::null());
 
         let mut child = cmd
             .spawn()
@@ -212,6 +230,8 @@ impl RcloneEngine {
 
         let _ = child.kill();
         let _ = child.wait();
+        #[cfg(target_os = "macos")]
+        self.job_guard.untrack_pid(child.id());
 
         let copy_res = if ready {
             let tmp_dest = PathBuf::from(format!("{}.tmp", self.host_key_path.display()));
@@ -245,7 +265,7 @@ impl RcloneEngine {
         let addr = format!("0.0.0.0:{}", params.port);
         let key_arg = self.host_key_path.to_string_lossy().to_string();
 
-        let mut cmd = Command::new(&self.rclone_path);
+        let mut cmd = rclone_command(&self.rclone_path);
         cmd.args([
             "serve",
             "sftp",
@@ -264,8 +284,7 @@ impl RcloneEngine {
         cmd.env("RCLONE_PASS", &params.password)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .creation_flags(CREATE_NO_WINDOW);
+            .stderr(Stdio::piped());
 
         let mut child = cmd
             .spawn()
@@ -283,6 +302,8 @@ impl RcloneEngine {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             if let Some(status) = try_wait_slot(&child_slot) {
+                #[cfg(target_os = "macos")]
+                self.job_guard.untrack_pid(pid);
                 let tail = read_stderr_tail(&stderr_lines);
                 anyhow::bail!(
                     "rclone serve sftp exited early ({status}): {tail}"
@@ -300,6 +321,8 @@ impl RcloneEngine {
 
             if Instant::now() >= deadline {
                 terminate_child_slot(child_slot).await;
+                #[cfg(target_os = "macos")]
+                self.job_guard.untrack_pid(pid);
                 let tail = read_stderr_tail(&stderr_lines);
                 anyhow::bail!(
                     "timed out waiting for SFTP listener on port {}: {tail}",
@@ -320,51 +343,65 @@ impl RcloneEngine {
 
     async fn stop_share_inner(&self, handle: &ShareHandle) -> anyhow::Result<()> {
         terminate_child_slot(Arc::clone(&handle.child)).await;
+        #[cfg(target_os = "macos")]
+        self.job_guard.untrack_pid(handle.pid);
         Ok(())
     }
 
     async fn start_mount_inner(&self, params: MountStartParams) -> anyhow::Result<MountHandle> {
-        let drive_ch = parse_drive_letter(&params.drive_letter)
-            .with_context(|| format!("invalid drive letter: {}", params.drive_letter))?;
-        let drive_letter = drive_ch.to_string();
-        let mount_target = format!("{drive_ch}:");
-        let drive_root = format!("{drive_ch}:\\");
-
         let rc_port = pick_free_loopback_port()?;
         let rc_token = Uuid::new_v4().simple().to_string();
         let obscured_pass = rclone_obscure(&params.password)?;
 
         let cache_dir = vfs_cache_root().join(&params.mount_id);
-        std::fs::create_dir_all(&cache_dir).with_context(|| {
-            format!("failed to create VFS cache dir {}", cache_dir.display())
-        })?;
+        std::fs::create_dir_all(&cache_dir)
+            .with_context(|| format!("failed to create VFS cache dir {}", cache_dir.display()))?;
         let cache_dir_str = cache_dir.to_string_lossy().to_string();
-        let volname = sanitize_volname(&params.volname);
         let rc_addr = format!("127.0.0.1:{rc_port}");
-
-        let mut cmd = Command::new(&self.rclone_path);
+        let mut cmd = rclone_command(&self.rclone_path);
+        #[cfg(target_os = "windows")]
+        let (drive_letter, drive_root) = {
+            let ch = crate::platform::parse_drive_letter(&params.drive_letter)
+                .with_context(|| format!("invalid drive letter: {}", params.drive_letter))?;
+            // Recheck after authentication and teardown of a previous handle.
+            anyhow::ensure!(
+                !crate::platform::is_drive_letter_in_use(&ch.to_string()),
+                "DRIVE_IN_USE"
+            );
+            cmd.args([
+                "mount",
+                ":sftp:",
+                &format!("{ch}:"),
+                "--volname",
+                &sanitize_volname(&params.volname),
+            ]);
+            (ch.to_string(), format!("{ch}:\\"))
+        };
+        #[cfg(target_os = "macos")]
+        let (drive_letter, drive_root) = {
+            let path = Path::new(params.mount_path.as_deref().context("INVALID_MOUNT_PATH")?);
+            platform::prepare_mount_dir(path)?;
+            cmd.args(["nfsmount", ":sftp:"]).arg(path);
+            (String::new(), path.to_owned())
+        };
         cmd.args([
-            "mount",
-            ":sftp:",
-            &mount_target,
-            "--volname",
-            &volname,
             "--vfs-cache-mode",
-            "writes",
+            "full",
             "--vfs-cache-max-age",
-            "5m",
+            "10m",
             "--vfs-cache-max-size",
             "2G",
             "--vfs-write-back",
             "1s",
             "--buffer-size",
-            "32M",
+            "0",
             "--vfs-read-chunk-size",
-            "16M",
+            "1M",
             "--vfs-read-chunk-size-limit",
-            "128M",
+            "32M",
+            "--vfs-fast-fingerprint",
             "--dir-cache-time",
-            "5s",
+            "15s",
             "--attr-timeout",
             "1s",
             "--poll-interval",
@@ -372,7 +409,7 @@ impl RcloneEngine {
             "--contimeout",
             "2s",
             "--timeout",
-            "4s",
+            "15s",
             "--low-level-retries",
             "1",
             "--retries",
@@ -387,6 +424,8 @@ impl RcloneEngine {
             "--rc-pass",
             &rc_token,
         ]);
+        #[cfg(target_os = "macos")]
+        cmd.args(["--noappledouble", "--noapplexattr"]);
         if params.read_only {
             cmd.arg("--read-only");
         }
@@ -400,11 +439,16 @@ impl RcloneEngine {
             .env("RCLONE_SFTP_CONCURRENCY", "64")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .creation_flags(CREATE_NO_WINDOW);
+            .stderr(Stdio::piped());
 
         let mut child = cmd
             .spawn()
+            .inspect_err(|_| {
+                #[cfg(target_os = "macos")]
+                if let Some(path) = &params.mount_path {
+                    platform::remove_managed_dir(Path::new(path));
+                }
+            })
             .with_context(|| format!("failed to spawn rclone mount for {}", params.mount_id))?;
         if let Err(err) = self.job_guard.assign_child(&child) {
             let _ = child.kill();
@@ -416,68 +460,130 @@ impl RcloneEngine {
         let stderr_lines = drain_stderr_tail(&mut child);
         let child_slot = Arc::new(Mutex::new(Some(child)));
 
-        let pid_url = format!("http://127.0.0.1:{rc_port}/core/pid");
-        let deadline = Instant::now() + Duration::from_secs(6);
-
-        loop {
-            if let Some(status) = try_wait_slot(&child_slot) {
-                let tail = read_stderr_tail(&stderr_lines);
-                anyhow::bail!("rclone mount exited early ({status}): {tail}");
-            }
-
-            let rc_ready = match self
-                .rc_client
-                .post(&pid_url)
-                .basic_auth("rc", Some(&rc_token))
-                .timeout(Duration::from_millis(500))
-                .send()
-                .await
-            {
-                Ok(resp) => resp.status().is_success(),
-                Err(_) => false,
-            };
-
-            if rc_ready {
-                let root_check = drive_root.clone();
-                let drive_exists =
-                    tokio::task::spawn_blocking(move || Path::new(&root_check).exists())
-                        .await
-                        .unwrap_or(false);
-                if drive_exists {
-                    break;
-                }
-            }
-
-            if Instant::now() >= deadline {
-                let handle_tmp = MountHandle {
-                    mount_id: params.mount_id.clone(),
-                    drive_letter: drive_letter.clone(),
-                    pid,
-                    rc_port,
-                    rc_token: rc_token.clone(),
-                    child: Arc::clone(&child_slot),
-                };
-                let _ = self.stop_mount_inner(&handle_tmp).await;
-                let tail = read_stderr_tail(&stderr_lines);
-                anyhow::bail!(
-                    "timed out waiting for mounted drive {}:\\ to become ready: {tail}",
-                    drive_ch
-                );
-            }
-
-            tokio::time::sleep(Duration::from_millis(120)).await;
-        }
-
-        Ok(MountHandle {
+        let handle = MountHandle {
             mount_id: params.mount_id,
             drive_letter,
+            mount_path: params.mount_path,
             pid,
             rc_port,
             rc_token,
             child: child_slot,
+        };
+        let pid_url = format!("http://127.0.0.1:{rc_port}/core/pid");
+        let timeout = Duration::from_secs(if cfg!(target_os = "macos") { 8 } else { 6 });
+        let ready = tokio::time::timeout(timeout, async {
+            loop {
+                if let Some(status) = try_wait_slot(&handle.child) {
+                    anyhow::bail!(
+                        "rclone mount exited early ({status}): {}",
+                        read_stderr_tail(&stderr_lines)
+                    );
+                }
+                let rc_ready = self
+                    .rc_client
+                    .post(&pid_url)
+                    .basic_auth("rc", Some(&handle.rc_token))
+                    .timeout(Duration::from_millis(500))
+                    .send()
+                    .await
+                    .is_ok_and(|r| r.status() == 200);
+                if rc_ready {
+                    let root = drive_root.clone();
+                    let mounted = tokio::task::spawn_blocking(move || {
+                        #[cfg(target_os = "windows")]
+                        return Path::new(&root).exists();
+                        #[cfg(target_os = "macos")]
+                        return platform::is_mountpoint_active(&root);
+                    })
+                    .await?;
+                    if mounted {
+                        #[cfg(target_os = "macos")]
+                        platform::update_active_mount(pid, &drive_root, true)?;
+                        return Ok(());
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(120)).await;
+            }
         })
+        .await
+        .unwrap_or_else(|_| {
+            Err(anyhow::anyhow!(
+                "timed out waiting for mount: {}",
+                read_stderr_tail(&stderr_lines)
+            ))
+        });
+        if let Err(err) = ready {
+            let _ = self.stop_mount_inner(&handle).await;
+            return Err(err);
+        }
+        Ok(handle)
     }
 
+    #[cfg(target_os = "macos")]
+    async fn wait_for_uploads(&self, handle: &MountHandle) -> anyhow::Result<()> {
+        let url = format!("http://127.0.0.1:{}/vfs/stats", handle.rc_port);
+        loop {
+            let stats: Value = self
+                .rc_client
+                .post(&url)
+                .basic_auth("rc", Some(&handle.rc_token))
+                .timeout(Duration::from_millis(500))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            let cache = &stats["diskCache"];
+            if cache["uploadsInProgress"] == 0 && cache["uploadsQueued"] == 0 {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn stop_mount_inner(&self, handle: &MountHandle) -> anyhow::Result<()> {
+        let path = PathBuf::from(handle.mount_path.as_ref().context("INVALID_MOUNT_PATH")?);
+        if handle.is_alive() {
+            let _ =
+                tokio::time::timeout(Duration::from_secs(5), self.wait_for_uploads(handle)).await;
+            if handle.is_alive() {
+                unsafe {
+                    libc::kill(handle.pid as i32, libc::SIGTERM);
+                }
+            }
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while handle.is_alive() && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        let timed_out = handle.is_alive();
+        let dir = path.clone();
+        let unmount = tokio::task::spawn_blocking(move || {
+            if timed_out
+                || platform::nfs_mounted(&dir).unwrap_or(false)
+                || platform::is_mountpoint_active(&dir)
+            {
+                return platform::force_unmount_path(&dir);
+            }
+            Ok(())
+        })
+        .await;
+        terminate_child_slot(Arc::clone(&handle.child)).await;
+        let active =
+            platform::nfs_mounted(&path).unwrap_or(false) || platform::is_mountpoint_active(&path);
+        if !active {
+            platform::remove_managed_dir(&path);
+        }
+        self.job_guard.untrack_pid(handle.pid);
+        if active {
+            unmount??;
+            anyhow::bail!("MOUNT_PATH_IN_USE");
+        }
+        platform::update_active_mount(handle.pid, &path, false)
+    }
+
+    #[cfg(target_os = "windows")]
     async fn stop_mount_inner(&self, handle: &MountHandle) -> anyhow::Result<()> {
         let quit_url = format!("http://127.0.0.1:{}/core/quit", handle.rc_port);
         let _ = self
@@ -569,7 +675,7 @@ fn pick_free_loopback_port() -> anyhow::Result<u16> {
     Ok(port)
 }
 
-fn sanitize_volname(raw: &str) -> String {
+pub(crate) fn sanitize_volname(raw: &str) -> String {
     let cleaned: String = raw
         .trim()
         .chars()
@@ -626,6 +732,7 @@ fn try_wait_slot(slot: &Arc<Mutex<Option<Child>>>) -> Option<std::process::ExitS
     }
 }
 
+#[cfg(target_os = "windows")]
 fn reap_if_exited(slot: &Arc<Mutex<Option<Child>>>) {
     if let Ok(mut guard) = slot.lock() {
         if let Some(ref mut child) = *guard {
@@ -663,7 +770,7 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_volname_handles_forbidden_chars_and_length() {
+    pub(crate) fn sanitize_volname_handles_forbidden_chars_and_length() {
         assert_eq!(sanitize_volname(""), "MoMount");
         assert_eq!(sanitize_volname("D:\\Media/Films:*?"), "D__Media_Films___");
         let long = "a".repeat(50);

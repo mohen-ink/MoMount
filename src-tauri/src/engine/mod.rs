@@ -18,7 +18,7 @@ pub struct ShareStartParams {
     pub read_only: bool,
 }
 
-/// Parameters required to mount a remote SFTP share onto a local Windows drive letter.
+/// Parameters required to mount a remote SFTP share onto a local drive or directory.
 #[derive(Debug, Clone)]
 pub struct MountStartParams {
     pub mount_id: String,
@@ -26,6 +26,7 @@ pub struct MountStartParams {
     pub sftp_port: u16,
     pub password: String,
     pub drive_letter: String,
+    pub mount_path: Option<String>,
     pub volname: String,
     pub read_only: bool,
 }
@@ -63,6 +64,7 @@ impl ShareHandle {
 pub struct MountHandle {
     pub mount_id: String,
     pub drive_letter: String,
+    pub mount_path: Option<String>,
     pub pid: u32,
     pub rc_port: u16,
     pub rc_token: String,

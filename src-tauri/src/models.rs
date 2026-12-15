@@ -76,10 +76,22 @@ pub struct SavedMountConfig {
     pub last_ip: String,
     pub control_port: u16,
     pub drive_letter: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount_path: Option<String>,
     pub password_dpapi: Option<String>,
     pub auto_mount: bool,
     pub is_manual: bool,
     pub read_only: bool,
+}
+
+impl SavedMountConfig {
+    pub fn effective_mount_target(&self) -> &str {
+        if cfg!(target_os = "macos") {
+            self.mount_path.as_deref().unwrap_or_default()
+        } else {
+            &self.drive_letter
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,6 +162,8 @@ pub struct MountStatusView {
     pub ip: String,
     pub control_port: u16,
     pub drive_letter: String,
+    #[serde(default)]
+    pub mount_path: Option<String>,
     pub state: MountState,
     pub auto_mount: bool,
     pub is_manual: bool,
@@ -157,6 +171,16 @@ pub struct MountStatusView {
     pub read_only: bool,
     pub speed_bytes_per_sec: u64,
     pub error: Option<String>,
+}
+
+impl MountStatusView {
+    pub fn effective_mount_target(&self) -> &str {
+        if cfg!(target_os = "macos") {
+            self.mount_path.as_deref().unwrap_or_default()
+        } else {
+            &self.drive_letter
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,6 +197,9 @@ pub struct LocalDriveInfo {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SystemStatus {
+    pub platform: String,
+    pub mount_backend: String,
+    pub default_mounts_root: Option<String>,
     pub app_version: String,
     pub winfsp_installed: bool,
     pub winfsp_version: Option<String>,
@@ -231,6 +258,8 @@ pub struct MountShareInput {
     pub ip: String,
     pub control_port: u16,
     pub drive_letter: String,
+    #[serde(default)]
+    pub mount_path: Option<String>,
     pub password: String,
     pub remember_password: bool,
     pub auto_mount: bool,

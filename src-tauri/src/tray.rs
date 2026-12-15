@@ -5,7 +5,7 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, Manager, Wry};
 
 use crate::models::{MountState, MountStatusView};
-use crate::{graceful_shutdown, show_main_window, win_platform, AppState};
+use crate::{graceful_shutdown, platform, show_main_window, AppState};
 
 const TRAY_ID: &str = "main-tray";
 const MENU_OPEN_APP: &str = "open_app";
@@ -13,7 +13,7 @@ const MENU_UNMOUNT_ALL: &str = "unmount_all";
 const MENU_QUIT_APP: &str = "quit_app";
 const MENU_MOUNT_OPEN_PREFIX: &str = "mount_open:";
 
-/// Builds and registers the dynamic Windows system tray icon and menu.
+/// Builds and registers the dynamic system tray icon and menu.
 pub fn init_tray(app: &AppHandle, state: &Arc<AppState>) -> anyhow::Result<()> {
     let mounts = state.mount_manager.list_views();
     let running_shares = state.share_manager.running_count();
@@ -22,7 +22,7 @@ pub fn init_tray(app: &AppHandle, state: &Arc<AppState>) -> anyhow::Result<()> {
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
         .menu(&menu)
         .tooltip(format_tooltip(&mounts, running_shares))
-        .show_menu_on_left_click(false)
+        .show_menu_on_left_click(cfg!(target_os = "macos"))
         .on_menu_event(|app, event| {
             let id = event.id().as_ref();
             if id == MENU_OPEN_APP {
@@ -36,9 +36,17 @@ pub fn init_tray(app: &AppHandle, state: &Arc<AppState>) -> anyhow::Result<()> {
                 }
             } else if id == MENU_QUIT_APP {
                 graceful_shutdown(app.clone());
-            } else if let Some(letter) = id.strip_prefix(MENU_MOUNT_OPEN_PREFIX) {
-                if let Err(err) = win_platform::open_in_explorer(letter) {
-                    tracing::warn!("tray open_in_explorer({letter}) failed: {err}");
+            } else if let Some(mount_id) = id.strip_prefix(MENU_MOUNT_OPEN_PREFIX) {
+                let state = app.state::<Arc<AppState>>();
+                if let Some(mount) = state
+                    .mount_manager
+                    .list_views()
+                    .into_iter()
+                    .find(|m| m.mount_id == mount_id && m.state == MountState::Mounted)
+                {
+                    if let Err(err) = platform::open_in_explorer(mount.effective_mount_target()) {
+                        tracing::warn!("tray open failed: {err}");
+                    }
                 }
             }
         })
@@ -51,7 +59,7 @@ pub fn init_tray(app: &AppHandle, state: &Arc<AppState>) -> anyhow::Result<()> {
             | TrayIconEvent::DoubleClick {
                 button: MouseButton::Left,
                 ..
-            } => {
+            } if cfg!(target_os = "windows") => {
                 show_main_window(tray.app_handle());
             }
             _ => {}
@@ -99,13 +107,18 @@ fn build_tray_menu(
     let mut has_active_or_pending = false;
 
     for m in mounts {
+        let label = if cfg!(target_os = "macos") {
+            m.share_name.clone()
+        } else {
+            format!("{}: {}", m.drive_letter, m.share_name)
+        };
         match m.state {
             MountState::Mounted => {
                 has_active_or_pending = true;
                 owned_mount_items.push(MenuItem::with_id(
                     app,
-                    format!("{MENU_MOUNT_OPEN_PREFIX}{}", m.drive_letter),
-                    format!("{}: {} (已挂载)", m.drive_letter, m.share_name),
+                    format!("{MENU_MOUNT_OPEN_PREFIX}{}", m.mount_id),
+                    format!("{label} (已挂载)"),
                     true,
                     None::<&str>,
                 )?);
@@ -115,7 +128,7 @@ fn build_tray_menu(
                 owned_mount_items.push(MenuItem::with_id(
                     app,
                     format!("mount_status:{}", m.mount_id),
-                    format!("{}: {} (连接中...)", m.drive_letter, m.share_name),
+                    format!("{label} (连接中...)"),
                     false,
                     None::<&str>,
                 )?);
@@ -125,7 +138,7 @@ fn build_tray_menu(
                 owned_mount_items.push(MenuItem::with_id(
                     app,
                     format!("mount_status:{}", m.mount_id),
-                    format!("{}: {} (正在安全卸载)", m.drive_letter, m.share_name),
+                    format!("{label} (正在安全卸载)"),
                     false,
                     None::<&str>,
                 )?);
@@ -135,7 +148,7 @@ fn build_tray_menu(
                 owned_mount_items.push(MenuItem::with_id(
                     app,
                     format!("mount_status:{}", m.mount_id),
-                    format!("{}: {} (断网重连中)", m.drive_letter, m.share_name),
+                    format!("{label} (断网重连中)"),
                     false,
                     None::<&str>,
                 )?);
@@ -144,7 +157,7 @@ fn build_tray_menu(
                 owned_mount_items.push(MenuItem::with_id(
                     app,
                     format!("mount_status:{}", m.mount_id),
-                    format!("{}: {} (密码已失效)", m.drive_letter, m.share_name),
+                    format!("{label} (密码已失效)"),
                     false,
                     None::<&str>,
                 )?);
