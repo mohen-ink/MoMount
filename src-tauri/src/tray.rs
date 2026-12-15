@@ -66,7 +66,7 @@ pub fn init_tray(app: &AppHandle, state: &Arc<AppState>) -> anyhow::Result<()> {
         });
 
     if let Some(icon) = app.default_window_icon().cloned() {
-        builder = builder.icon(icon);
+        builder = builder.icon_templated(icon);
     }
 
     builder.build(app)?;
