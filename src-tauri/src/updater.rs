@@ -1,8 +1,8 @@
 use std::cmp::Ordering;
 #[cfg(target_os = "windows")]
-use std::os::windows::process::CommandExt;
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::Context;
 use serde::Deserialize;
@@ -10,11 +10,11 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 #[cfg(target_os = "windows")]
-use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, DETACHED_PROCESS};
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
+#[cfg(target_os = "windows")]
+use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 use crate::models::{UpdateCheckResult, UpdateProgress};
-#[cfg(target_os = "windows")]
-use crate::platform;
 
 pub const GITHUB_REPO_OWNER: &str = "mohen-ink";
 pub const GITHUB_REPO_NAME: &str = "MoMount";
@@ -24,6 +24,10 @@ const GITHUB_LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/mohen-ink/MoMount/releases/latest";
 
 const MIN_INSTALLER_BYTES: u64 = 1_048_576; // 1 MiB sanity threshold
+const UPDATE_FILE_PREFIX: &str = "MoMount-Update-";
+const STALE_INSTALLER_MIN_AGE: Duration = Duration::from_secs(5 * 60);
+#[cfg(any(test, target_os = "windows"))]
+const WINDOWS_NSIS_UPDATE_ARGS: &str = "/P /UPDATE /R";
 
 #[derive(Debug, Deserialize)]
 struct GitHubRelease {
@@ -324,7 +328,7 @@ where
     F: Fn(UpdateProgress) + Send + Sync,
 {
     #[cfg(target_os = "windows")]
-    let (platform, extension, installing) = ("Windows", "exe", "校验通过，正在准备静默安装并重启 MoMount...");
+    let (platform, extension, installing) = ("Windows", "exe", "校验通过，正在启动安装程序并自动重启 MoMount...");
     #[cfg(target_os = "macos")]
     let (platform, extension, installing) = ("macOS", "dmg", "校验通过，正在打开安装包（DMG）...");
 
@@ -378,7 +382,7 @@ where
         .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' })
         .collect();
     let installer_path = std::env::temp_dir().join(format!(
-        "MoMount-Update-{safe_ver}-{}.{extension}",
+        "{UPDATE_FILE_PREFIX}{safe_ver}-{}.{extension}",
         Uuid::new_v4().simple()
     ));
 
@@ -480,66 +484,87 @@ where
     Ok(installer_path)
 }
 
+/// Removes leftover temporary update installers from previous runs.
+pub fn cleanup_stale_installers() {
+    cleanup_stale_installers_in(&std::env::temp_dir(), STALE_INSTALLER_MIN_AGE);
+}
+
+fn cleanup_stale_installers_in(dir: &Path, min_age: Duration) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        let is_installer = name.starts_with(UPDATE_FILE_PREFIX)
+            && (lower.ends_with(".exe") || lower.ends_with(".dmg"));
+        if !is_installer {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        if min_age > Duration::ZERO {
+            let Ok(modified) = meta.modified() else {
+                continue;
+            };
+            let Ok(age) = now.duration_since(modified) else {
+                continue;
+            };
+            if age < min_age {
+                continue;
+            }
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
 #[cfg(target_os = "windows")]
-/// Spawns a detached helper script that waits for the current MoMount process to exit,
-/// runs the NSIS installer silently (`/S`), relaunches the updated application, and deletes the temp file.
-pub fn launch_installer(
-    installer_path: &Path,
-    current_pid: u32,
-    relaunch_exe: &Path,
-) -> anyhow::Result<()> {
-    let installer_escaped = installer_path.to_string_lossy().replace('\'', "''");
-    let exe_escaped = relaunch_exe.to_string_lossy().replace('\'', "''");
+/// Launches the downloaded Tauri NSIS installer directly via `ShellExecuteW`
+/// with `/P /UPDATE /R` (passive progress UI, update mode, automatic relaunch).
+pub fn launch_installer(installer_path: &Path) -> anyhow::Result<()> {
+    let verb_w: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
+    let file_w: Vec<u16> = installer_path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let params_w: Vec<u16> = WINDOWS_NSIS_UPDATE_ARGS
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
 
-    let ps_script = format!(
-        "$ErrorActionPreference = 'SilentlyContinue'; \
-         $pidToWait = {current_pid}; \
-         for ($i = 0; $i -lt 60; $i++) {{ \
-           if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) {{ break }} \
-           Start-Sleep -Milliseconds 250 \
-         }}; \
-         $installer = '{installer_escaped}'; \
-         $exe = '{exe_escaped}'; \
-         $fallbackExe = Join-Path $env:LOCALAPPDATA 'MoMount\\MoMount.exe'; \
-         $proc = Start-Process -FilePath $installer -ArgumentList '/S' -Wait -PassThru; \
-         if ($null -eq $proc -or $proc.ExitCode -ne 0) {{ \
-           Start-Process -FilePath $installer -Wait; \
-         }}; \
-         Start-Sleep -Milliseconds 600; \
-         if (Test-Path -LiteralPath $exe) {{ \
-           Start-Process -FilePath $exe; \
-         }} elseif (Test-Path -LiteralPath $fallbackExe) {{ \
-           Start-Process -FilePath $fallbackExe; \
-         }}; \
-         Remove-Item -LiteralPath $installer -Force -ErrorAction SilentlyContinue"
-    );
-
-    let encoded = platform::encode_ps_utf16le(&ps_script);
-
-    std::process::Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-WindowStyle",
-            "Hidden",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-EncodedCommand",
-            &encoded,
-        ])
-        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
-        .spawn()
-        .context("无法启动更新安装程序")?;
+    // SAFETY: `verb_w`, `file_w`, and `params_w` are valid NUL-terminated UTF-16 strings
+    // that outlive the `ShellExecuteW` call.
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb_w.as_ptr(),
+            file_w.as_ptr(),
+            params_w.as_ptr(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (result as isize) <= 32 {
+        anyhow::bail!(
+            "无法启动更新安装程序（ShellExecuteW 返回错误码 {}）",
+            result as isize
+        );
+    }
 
     Ok(())
 }
 
 #[cfg(target_os = "macos")]
-pub fn launch_installer(
-    installer_path: &Path,
-    _current_pid: u32,
-    _relaunch_exe: &Path,
-) -> anyhow::Result<()> {
+pub fn launch_installer(installer_path: &Path) -> anyhow::Result<()> {
     let status = std::process::Command::new("/usr/bin/open")
         .arg(installer_path)
         .status()
@@ -614,5 +639,40 @@ e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  MoMount_0.2.0_
         assert!(!valid_dmg_download(MIN_INSTALLER_BYTES, b"  <HTML>"));
         assert!(!valid_dmg_download(MIN_INSTALLER_BYTES, b"\n<!DOCTYPE html>"));
         assert!(valid_dmg_download(MIN_INSTALLER_BYTES, b"data"));
+    }
+
+    #[test]
+    fn windows_nsis_args_use_passive_update_relaunch() {
+        let args: Vec<&str> = WINDOWS_NSIS_UPDATE_ARGS.split_whitespace().collect();
+        assert_eq!(args, vec!["/P", "/UPDATE", "/R"]);
+    }
+
+    #[test]
+    fn cleanup_stale_installers_only_removes_expired_update_packages() {
+        let dir = std::env::temp_dir().join(format!("momount-cleanup-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("MoMount-Update-0.1.1-abc.exe");
+        let dmg = dir.join("MoMount-Update-0.1.1-def.dmg");
+        let other = dir.join("keep-me.exe");
+        let other_ext = dir.join("MoMount-Update-0.1.1-abc.txt");
+        for f in [&exe, &dmg, &other, &other_ext] {
+            std::fs::write(f, b"test").unwrap();
+        }
+
+        // Fresh files should be kept when min_age is non-zero.
+        cleanup_stale_installers_in(&dir, Duration::from_secs(60));
+        assert!(exe.exists());
+        assert!(dmg.exists());
+        assert!(other.exists());
+        assert!(other_ext.exists());
+
+        // Expired installers should be deleted while unrelated files remain untouched.
+        cleanup_stale_installers_in(&dir, Duration::ZERO);
+        assert!(!exe.exists());
+        assert!(!dmg.exists());
+        assert!(other.exists());
+        assert!(other_ext.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

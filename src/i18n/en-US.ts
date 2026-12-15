@@ -215,7 +215,7 @@ export const enUS: TranslationDict = {
       openGithub: "View on GitHub",
       stageDownloading: "Downloading update installer...",
       stageVerifying: "Verifying package integrity...",
-      stageInstalling: "Installing silently and restarting MoMount...",
+      stageInstalling: "Launching installer to update and restart MoMount...",
       stageOpeningDmg: "Opening the DMG...",
       stageError: "Update failed. Retry or download manually from GitHub.",
     },

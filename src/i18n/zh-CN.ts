@@ -213,7 +213,7 @@ export const zhCN = {
       openGithub: "在 GitHub 查看",
       stageDownloading: "正在下载更新安装包...",
       stageVerifying: "正在校验安装包完整性...",
-      stageInstalling: "正在静默安装并重启 MoMount...",
+      stageInstalling: "正在启动安装程序并自动重启 MoMount...",
       stageOpeningDmg: "正在打开安装包（DMG）...",
       stageError: "更新失败，请重试或前往 GitHub 手动下载。",
     },

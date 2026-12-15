@@ -338,15 +338,11 @@ pub async fn download_and_install_update(
         }
     };
 
-    let current_exe = std::env::current_exe()
-        .map_err(|e| format!("无法获取当前程序路径: {e}"))?;
-    let current_pid = std::process::id();
-
     state.is_quitting.store(true, Ordering::SeqCst);
     state.mount_manager.stop_all_mounts().await;
     state.share_manager.stop_all().await;
 
-    if let Err(err) = updater::launch_installer(&installer_path, current_pid, &current_exe) {
+    if let Err(err) = updater::launch_installer(&installer_path) {
         state.is_quitting.store(false, Ordering::SeqCst);
         let _ = tokio::fs::remove_file(&installer_path).await;
         return Err(err.to_string());

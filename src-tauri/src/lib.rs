@@ -332,10 +332,11 @@ pub fn run() {
                 });
             }
 
-            // Probe rclone version and start all enabled local shares in the background.
+            // Probe rclone version, clean up stale temp installers, and start all enabled local shares in the background.
             {
                 let state_for_boot = Arc::clone(&app_state);
                 tauri::async_runtime::spawn(async move {
+                    let _ = tokio::task::spawn_blocking(updater::cleanup_stale_installers).await;
                     state_for_boot.ensure_rclone_version_probed().await;
                     if !state_for_boot.is_quitting.load(Ordering::SeqCst) {
                         state_for_boot.share_manager.start_all_enabled().await;

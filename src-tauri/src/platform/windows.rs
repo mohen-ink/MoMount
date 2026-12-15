@@ -438,7 +438,7 @@ async fn resolve_winfsp_msi_url(client: &reqwest::Client) -> String {
     WINFSP_FALLBACK_MSI_URL.to_string()
 }
 
-pub(crate) fn encode_ps_utf16le(script: &str) -> String {
+fn encode_ps_utf16le(script: &str) -> String {
     let utf16_bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
     STANDARD.encode(utf16_bytes)
 }
